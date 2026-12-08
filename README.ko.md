@@ -70,7 +70,7 @@ cp .env.example .env          # 设 POSTGRES_PASSWORD
 docker compose up -d          # 自动拉镜像 + PostgreSQL 并启动
 ```
 
-**<http://localhost:8787>**에 접속하고, 최초 실행 시 `/setup`에서 관리자 비밀번호를 설정합니다.
+[http://localhost:8787](http://localhost:8787)에 접속하고, 최초 실행 시 `/setup`에서 관리자 비밀번호를 설정합니다.
 
 ### 방법 2: 미리 빌드된 바이너리 다운로드
 
@@ -81,7 +81,7 @@ cp config.example.json config.json    # 填好 database 连接
 ./antifox                             # Windows 为 antifox.exe
 ```
 
-**<http://localhost:8787>**에 접속합니다.
+[http://localhost:8787](http://localhost:8787)에 접속합니다.
 
 ### 방법 3: 소스에서 빌드
 
