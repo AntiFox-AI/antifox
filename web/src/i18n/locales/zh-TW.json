@@ -1953,5 +1953,11 @@
     "format": "報告格式",
     "formatDocx": "Word 文件 (.docx)",
     "formatMd": "Markdown 交付包 (.zip：md+截圖)"
+  },
+  "search": {
+    "title": "搜尋",
+    "description": "搜尋頁面與功能",
+    "placeholder": "搜尋儀表板、使用者等…",
+    "empty": "找不到結果。"
   }
 }

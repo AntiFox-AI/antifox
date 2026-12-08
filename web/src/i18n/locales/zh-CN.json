@@ -1953,5 +1953,11 @@
     "format": "报告格式",
     "formatDocx": "Word 文档 (.docx)",
     "formatMd": "Markdown 交付包 (.zip：md+截图)"
+  },
+  "search": {
+    "title": "搜索",
+    "description": "搜索页面和功能",
+    "placeholder": "搜索仪表盘、用户等…",
+    "empty": "未找到结果。"
   }
 }

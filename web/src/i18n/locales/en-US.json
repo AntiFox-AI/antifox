@@ -1953,5 +1953,11 @@
     "format": "Format",
     "formatDocx": "Word (.docx)",
     "formatMd": "Markdown bundle (.zip: md+images)"
+  },
+  "search": {
+    "title": "Search",
+    "description": "Search pages and features",
+    "placeholder": "Search dashboards, users, and more…",
+    "empty": "No results found."
   }
 }
