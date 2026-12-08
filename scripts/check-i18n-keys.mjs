@@ -82,7 +82,8 @@ if (missing.size === 0) {
 const CJK = /[一-鿿]/;
 const residual = [];
 for (const f of files) {
-  if (f.includes("/i18n/locales/") || f.includes("/lib/mock/")) continue;
+  const relativePath = f.slice(SRC.length).replaceAll("\\", "/");
+  if (relativePath.startsWith("i18n/locales/") || relativePath.startsWith("lib/mock/")) continue;
   const lines = readFileSync(f, "utf8").split("\n");
   let n = 0;
   for (const line of lines) {
