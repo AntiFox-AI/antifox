@@ -796,7 +796,7 @@ export default function LLMPage() {
 
           <Card className="lg:order-1">
             <CardHeader className="has-data-[slot=card-action]:grid-cols-[1fr_auto]">
-              <CardTitle>Profiles</CardTitle>
+              <CardTitle>{t("llm.profilesTitle")}</CardTitle>
               <CardDescription>{t("llm.profilesDesc")}</CardDescription>
               <CardAction className="self-center">
                 <NewProfileDialog

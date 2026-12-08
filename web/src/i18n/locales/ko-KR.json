@@ -645,7 +645,7 @@
     "stopRun": "이번 실행 중지",
     "custom": "맞춤",
     "agentPlaceholder": "에이전트 선택…",
-    "startWith": "\"{{name}}\" 에이전트와 대화 시작",
+    "startWith": "\"{{name}}\"와 대화 시작",
     "composerPlaceholder": "메시지를 입력하세요. 보내려면 Enter를 누르고 새 줄을 입력하려면 Shift+Enter를 누르세요.",
     "agentReplying": "에이전트가 답변 중입니다…",
     "newChat": "새 채팅",
@@ -1057,7 +1057,8 @@
       "cannotDeleteActive": "현재 활성화된 프로필은 삭제할 수 없습니다.",
       "deleted": "프로필이 삭제되었습니다: {{name}}",
       "deleteFailed": "삭제 실패: {{msg}}"
-    }
+    },
+    "profilesTitle": "프로필"
   },
   "rbac": {
     "title": "사용자 관리",
@@ -1959,5 +1960,35 @@
     "description": "페이지와 기능 검색",
     "placeholder": "대시보드·사용자 등 검색…",
     "empty": "검색 결과가 없습니다."
+  },
+  "layoutControls": {
+    "title": "화면 설정",
+    "description": "대시보드의 모양과 배치를 조정합니다.",
+    "themePreset": "테마 색상",
+    "presetPlaceholder": "테마 선택",
+    "fonts": "글꼴",
+    "selectFont": "글꼴 선택",
+    "themeMode": "화면 모드",
+    "light": "라이트",
+    "dark": "다크",
+    "system": "시스템 설정",
+    "pageLayout": "페이지 배치",
+    "centered": "가운데",
+    "fullWidth": "전체 너비",
+    "navbarBehavior": "상단 메뉴 동작",
+    "sticky": "고정",
+    "scroll": "스크롤",
+    "sidebarStyle": "사이드바 스타일",
+    "inset": "안쪽",
+    "sidebar": "기본",
+    "floating": "떠 있는 형태",
+    "sidebarCollapseMode": "사이드바 접기 방식",
+    "icon": "아이콘",
+    "offcanvas": "화면 밖으로",
+    "restoreDefaults": "기본값 복원",
+    "presetDefault": "기본",
+    "presetBrutalist": "브루탈리스트",
+    "presetSoftPop": "소프트 팝",
+    "presetTangerine": "탠저린"
   }
 }
