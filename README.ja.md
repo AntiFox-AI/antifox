@@ -6,7 +6,7 @@
 
 偵察からレポート納品まで — マルチエージェントによる自律実行 · 完全な可観測性 · インタラクティブ · 納品可能
 
-[中文](README.md) | [English](README.en.md) | 日本語
+[中文](README.md) | [English](README.en.md) | 日本語 | [한국어](README.ko.md)
 
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/AntiFox-AI/antifox?color=success)](https://github.com/AntiFox-AI/antifox/releases/latest)
