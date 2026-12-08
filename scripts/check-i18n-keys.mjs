@@ -3,9 +3,38 @@
 // 报告：① 代码引用但 JSON 缺失的键（会显示原始 key，需补）；② 残留中文硬编码文件。
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const SRC = new URL("../web/src/", import.meta.url).pathname;
+const SRC = fileURLToPath(new URL("../web/src/", import.meta.url));
 const zhCN = JSON.parse(readFileSync(join(SRC, "i18n/locales/zh-CN.json"), "utf8"));
+const enUS = JSON.parse(readFileSync(join(SRC, "i18n/locales/en-US.json"), "utf8"));
+const koKR = JSON.parse(readFileSync(join(SRC, "i18n/locales/ko-KR.json"), "utf8"));
+
+function flatten(obj, prefix = "", out = new Map()) {
+  for (const [key, value] of Object.entries(obj)) {
+    const path = prefix ? `${prefix}.${key}` : key;
+    if (value && typeof value === "object" && !Array.isArray(value)) flatten(value, path, out);
+    else out.set(path, value);
+  }
+  return out;
+}
+
+const reference = flatten(enUS);
+const korean = flatten(koKR);
+const variablePattern = /{{[^{}]+}}/g;
+const localeErrors = [];
+for (const [key, value] of reference) {
+  if (!korean.has(key)) localeErrors.push(`missing: ${key}`);
+  else if (typeof korean.get(key) !== "string" || !korean.get(key).trim()) localeErrors.push(`empty: ${key}`);
+  else {
+    const expected = (value.match(variablePattern) ?? []).sort();
+    const actual = (korean.get(key).match(variablePattern) ?? []).sort();
+    if (JSON.stringify(expected) !== JSON.stringify(actual)) localeErrors.push(`variables: ${key}`);
+  }
+}
+for (const key of korean.keys()) if (!reference.has(key)) localeErrors.push(`extra: ${key}`);
+console.log(`ko-KR: ${korean.size} strings, ${localeErrors.length} key/variable errors.`);
+for (const error of localeErrors) console.log(`  ${error}`);
 
 function walk(dir, acc = []) {
   for (const e of readdirSync(dir)) {
@@ -67,4 +96,4 @@ residual.sort((a, b) => b[1] - a[1]);
 console.log(`\n残留含中文（非注释、非 mock/locale）文件 ${residual.length} 个：`);
 for (const [f, n] of residual) console.log(`  ${String(n).padStart(4)}  ${f}`);
 
-process.exit(missing.size === 0 ? 0 : 1);
+process.exit(missing.size === 0 && localeErrors.length === 0 ? 0 : 1);
