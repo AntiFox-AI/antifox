@@ -69,6 +69,7 @@ function getAvailableItems(items: SearchItem[]) {
 }
 
 const recommendations = getAvailableItems(searchItems);
+const groupIdByLabel = new Map(sidebarItems.filter((group) => group.label).map((group) => [group.label, group.id]));
 
 function groupBy(items: SearchItem[]) {
   const groups = [...new Set(items.map((item) => item.group))];
@@ -110,21 +111,27 @@ export function SearchDialog() {
     }
   };
 
+  const translatedGroup = (group: string) => {
+    const id = groupIdByLabel.get(group);
+    return id ? t(`navGroup.${id}`, { defaultValue: group }) : group;
+  };
+  const translatedLabel = (item: SearchItem) => t(`nav.${item.id}`, { defaultValue: item.label });
+
   const renderGroups = (items: SearchItem[]) =>
     groupBy(items).map(({ group, items: groupItems }, index) => (
       <React.Fragment key={group}>
         {index > 0 && <CommandSeparator />}
-        <CommandGroup heading={group}>
+        <CommandGroup heading={translatedGroup(group)}>
           {groupItems.map((item) => (
             <CommandItem
               disabled={item.disabled}
               key={`${group}-${item.id}`}
-              value={`${item.group} ${item.label}`}
+              value={`${translatedGroup(group)} ${translatedLabel(item)}`}
               onSelect={() => handleSelect(item)}
             >
               <span className="flex min-w-0 items-center gap-2">
                 {item.icon && <item.icon />}
-                <span className="truncate">{item.label}</span>
+                <span className="truncate">{translatedLabel(item)}</span>
               </span>
             </CommandItem>
           ))}
