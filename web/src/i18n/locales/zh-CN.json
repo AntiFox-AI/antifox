@@ -1057,7 +1057,8 @@
       "cannotDeleteActive": "无法删除当前激活的 Profile",
       "deleted": "已删除 Profile：{{name}}",
       "deleteFailed": "删除失败：{{msg}}"
-    }
+    },
+    "profilesTitle": "配置列表"
   },
   "rbac": {
     "title": "用户管理",
@@ -1953,5 +1954,41 @@
     "format": "报告格式",
     "formatDocx": "Word 文档 (.docx)",
     "formatMd": "Markdown 交付包 (.zip：md+截图)"
+  },
+  "search": {
+    "title": "搜索",
+    "description": "搜索页面和功能",
+    "placeholder": "搜索仪表盘、用户等…",
+    "empty": "未找到结果。"
+  },
+  "layoutControls": {
+    "title": "偏好设置",
+    "description": "自定义仪表盘外观和布局。",
+    "themePreset": "主题预设",
+    "presetPlaceholder": "选择预设",
+    "fonts": "字体",
+    "selectFont": "选择字体",
+    "themeMode": "主题模式",
+    "light": "浅色",
+    "dark": "深色",
+    "system": "跟随系统",
+    "pageLayout": "页面布局",
+    "centered": "居中",
+    "fullWidth": "全宽",
+    "navbarBehavior": "导航栏行为",
+    "sticky": "固定",
+    "scroll": "随页面滚动",
+    "sidebarStyle": "侧边栏样式",
+    "inset": "内嵌",
+    "sidebar": "侧边栏",
+    "floating": "悬浮",
+    "sidebarCollapseMode": "侧边栏折叠方式",
+    "icon": "图标",
+    "offcanvas": "移出画面",
+    "restoreDefaults": "恢复默认设置",
+    "presetDefault": "默认",
+    "presetBrutalist": "粗野主义",
+    "presetSoftPop": "柔和波普",
+    "presetTangerine": "橘色"
   }
 }

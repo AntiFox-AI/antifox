@@ -5,6 +5,7 @@ import * as React from "react";
 import { XIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import i18n from "@/i18n/config";
 import { HttpPacket, requestWithHost, statusTone } from "@/components/http-packet";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -13,7 +14,7 @@ import type { TrafficDetail, TrafficExchange } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 function fmtTime(ts: string) {
-  return new Date(ts).toLocaleString("zh-CN", {
+  return new Date(ts).toLocaleString(i18n.language, {
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",

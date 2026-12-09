@@ -1057,7 +1057,8 @@
       "cannotDeleteActive": "Cannot delete the currently active Profile",
       "deleted": "Profile deleted: {{name}}",
       "deleteFailed": "Delete failed: {{msg}}"
-    }
+    },
+    "profilesTitle": "Profiles"
   },
   "rbac": {
     "title": "User Management",
@@ -1953,5 +1954,41 @@
     "format": "Format",
     "formatDocx": "Word (.docx)",
     "formatMd": "Markdown bundle (.zip: md+images)"
+  },
+  "search": {
+    "title": "Search",
+    "description": "Search pages and features",
+    "placeholder": "Search dashboards, users, and more…",
+    "empty": "No results found."
+  },
+  "layoutControls": {
+    "title": "Preferences",
+    "description": "Customize your dashboard layout preferences.",
+    "themePreset": "Theme Preset",
+    "presetPlaceholder": "Preset",
+    "fonts": "Fonts",
+    "selectFont": "Select font",
+    "themeMode": "Theme Mode",
+    "light": "Light",
+    "dark": "Dark",
+    "system": "System",
+    "pageLayout": "Page Layout",
+    "centered": "Centered",
+    "fullWidth": "Full Width",
+    "navbarBehavior": "Navbar Behavior",
+    "sticky": "Sticky",
+    "scroll": "Scroll",
+    "sidebarStyle": "Sidebar Style",
+    "inset": "Inset",
+    "sidebar": "Sidebar",
+    "floating": "Floating",
+    "sidebarCollapseMode": "Sidebar Collapse Mode",
+    "icon": "Icon",
+    "offcanvas": "OffCanvas",
+    "restoreDefaults": "Restore Defaults",
+    "presetDefault": "Default",
+    "presetBrutalist": "Brutalist",
+    "presetSoftPop": "Soft Pop",
+    "presetTangerine": "Tangerine"
   }
 }

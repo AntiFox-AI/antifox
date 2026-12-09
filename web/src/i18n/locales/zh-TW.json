@@ -1057,7 +1057,8 @@
       "cannotDeleteActive": "無法刪除目前啟用的 Profile",
       "deleted": "已刪除 Profile：{{name}}",
       "deleteFailed": "刪除失敗：{{msg}}"
-    }
+    },
+    "profilesTitle": "設定檔列表"
   },
   "rbac": {
     "title": "使用者管理",
@@ -1953,5 +1954,41 @@
     "format": "報告格式",
     "formatDocx": "Word 文件 (.docx)",
     "formatMd": "Markdown 交付包 (.zip：md+截圖)"
+  },
+  "search": {
+    "title": "搜尋",
+    "description": "搜尋頁面與功能",
+    "placeholder": "搜尋儀表板、使用者等…",
+    "empty": "找不到結果。"
+  },
+  "layoutControls": {
+    "title": "偏好設定",
+    "description": "自訂儀表板外觀與版面。",
+    "themePreset": "主題預設",
+    "presetPlaceholder": "選擇預設",
+    "fonts": "字型",
+    "selectFont": "選擇字型",
+    "themeMode": "主題模式",
+    "light": "淺色",
+    "dark": "深色",
+    "system": "跟隨系統",
+    "pageLayout": "頁面版面",
+    "centered": "置中",
+    "fullWidth": "全寬",
+    "navbarBehavior": "導覽列行為",
+    "sticky": "固定",
+    "scroll": "隨頁面捲動",
+    "sidebarStyle": "側邊欄樣式",
+    "inset": "內嵌",
+    "sidebar": "側邊欄",
+    "floating": "浮動",
+    "sidebarCollapseMode": "側邊欄收合方式",
+    "icon": "圖示",
+    "offcanvas": "移出畫面",
+    "restoreDefaults": "還原預設設定",
+    "presetDefault": "預設",
+    "presetBrutalist": "粗獷主義",
+    "presetSoftPop": "柔和普普",
+    "presetTangerine": "橘色"
   }
 }
