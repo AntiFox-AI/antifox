@@ -195,6 +195,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 
 			var results []result
 			var errs []errEntry
+			var filtered []map[string]any
 
 			for i, item := range a.Assets {
 				typ := strings.TrimSpace(item.Type)
@@ -290,6 +291,15 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				}
 
 				if err != nil {
+					// 质量闸门拒收（通配假主机/边缘空壳/占位域）：不是失败，是"这条不值得记录"。
+					// 单独返回并提示不要重试，避免模型反复提交同一批垃圾。
+					if db.IsAssetFiltered(err) {
+						filtered = append(filtered, map[string]any{
+							"index": i, "type": typ, "reason": err.Error(),
+							"hint": "命中资产质量规则，已跳过且不会写入资产库/研究空间；请勿重复提交",
+						})
+						continue
+					}
 					errs = append(errs, errEntry{Index: i, Error: err.Error()})
 					continue
 				}
@@ -313,10 +323,14 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				}
 			}
 
-			return jsonResult(map[string]any{
+			out := map[string]any{
 				"results": results,
 				"errors":  errs,
-			})
+			}
+			if len(filtered) > 0 {
+				out["filtered"] = filtered
+			}
+			return jsonResult(out)
 		},
 	)
 }

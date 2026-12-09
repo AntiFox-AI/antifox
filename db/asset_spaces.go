@@ -10,6 +10,9 @@ import (
 //go:embed asset_spaces_schema.sql
 var assetSpacesSchemaSQL string
 
+//go:embed asset_quality_schema.sql
+var assetQualitySchemaSQL string
+
 // InitAssetSpacesSchema replaces the historical global uniqueness keys. Call
 // after the base schema and InitSpacesSchema have added space_id to all tables.
 // It is idempotent, including after schema.sql has been applied again.
@@ -26,6 +29,9 @@ func (d *DB) InitAssetSpacesSchema() error {
 	// same asset-scope migration so no environment can have assets without them.
 	if _, err := tx.Exec(assetExclusionsSchemaSQL); err != nil {
 		return fmt.Errorf("apply asset exclusions schema: %w", err)
+	}
+	if _, err := tx.Exec(assetQualitySchemaSQL); err != nil {
+		return fmt.Errorf("apply asset quality schema: %w", err)
 	}
 	return tx.Commit()
 }

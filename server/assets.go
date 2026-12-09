@@ -417,6 +417,7 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 	}
 	var results []result
 	var errs []errEntry
+	var filtered []map[string]any
 
 	for i, a := range req.Assets {
 		var id int64
@@ -451,10 +452,18 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if err != nil {
+			if db.IsAssetFiltered(err) {
+				filtered = append(filtered, map[string]any{"index": i, "type": a.Type, "reason": err.Error()})
+				continue
+			}
 			errs = append(errs, errEntry{Index: i, Error: err.Error()})
 			continue
 		}
 		results = append(results, result{Index: i, ID: id, Type: a.Type})
 	}
-	writeJSON(w, 200, map[string]any{"results": results, "errors": errs})
+	out := map[string]any{"results": results, "errors": errs}
+	if len(filtered) > 0 {
+		out["filtered"] = filtered
+	}
+	writeJSON(w, 200, out)
 }

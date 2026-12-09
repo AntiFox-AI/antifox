@@ -247,6 +247,9 @@ type UpsertRootDomainReq struct {
 
 // UpsertRootDomain idempotently inserts or merges a root domain asset.
 func (s *AssetStore) UpsertRootDomain(req UpsertRootDomainReq) (int64, error) {
+	if err := s.filterHost(context.Background(), req.Domain); err != nil {
+		return 0, err
+	}
 	if err := s.CheckAssetAllowed(context.Background(), req.Domain); err != nil {
 		return 0, err
 	}
@@ -414,6 +417,9 @@ type UpsertSubdomainReq struct {
 // UpsertSubdomain idempotently inserts or merges a subdomain asset and triggers
 // side effects: root_domain upsert + IP bound_domains update.
 func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (id int64, err error) {
+	if err := s.filterHost(context.Background(), req.Domain); err != nil {
+		return 0, err
+	}
 	if err := s.CheckAssetAllowed(context.Background(), req.Domain); err != nil {
 		return 0, err
 	}
@@ -620,6 +626,12 @@ type UpsertHTTPServiceReq struct {
 // UpsertHTTPService inserts or merges an HTTP service asset. Domain, port,
 // service_name, and root_domain are auto-extracted from URL.
 func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) {
+	if err := s.filterHost(context.Background(), req.URL); err != nil {
+		return 0, err
+	}
+	if serviceLooksEmptyShell(req.StatusCode, req.ContentLength, req.PageTitle, req.Technologies, req.FaviconMMH3) {
+		return 0, s.recordFiltered(context.Background(), FilterEmptyShell, assetPrimaryHost(req.URL))
+	}
 	if err := s.CheckAssetAllowed(context.Background(), req.URL); err != nil {
 		return 0, err
 	}
@@ -751,6 +763,9 @@ type UpsertOtherServiceReq struct {
 
 // UpsertOtherService inserts or merges a non-HTTP service asset.
 func (s *AssetStore) UpsertOtherService(req UpsertOtherServiceReq) (int64, error) {
+	if err := s.filterHost(context.Background(), firstNonEmpty(req.Domain, req.IP)); err != nil {
+		return 0, err
+	}
 	primary := req.Domain
 	if primary == "" {
 		primary = req.IP
@@ -882,6 +897,9 @@ type UpsertEndpointReq struct {
 // UpsertEndpoint inserts or merges an endpoint asset. Domain, port, root_domain
 // are auto-extracted from the URL.
 func (s *AssetStore) UpsertEndpoint(req UpsertEndpointReq) (int64, error) {
+	if err := s.filterHost(context.Background(), req.URL); err != nil {
+		return 0, err
+	}
 	if err := s.CheckAssetAllowed(context.Background(), req.URL); err != nil {
 		return 0, err
 	}

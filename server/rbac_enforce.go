@@ -90,6 +90,10 @@ func permissionForRequest(method, fullPath string) string {
 		return "traffic:read"
 	case p == "/assets/root-domains/preview" && method == http.MethodPost:
 		return "asset:read"
+	case p == "/assets/quality-cleanup/preview" && method == http.MethodPost:
+		return "asset:read"
+	case p == "/assets/quality-cleanup/remove" && method == http.MethodPost:
+		return "asset:delete"
 	case p == "/assets/root-domains/remove" && method == http.MethodPost:
 		return "asset:delete"
 	case strings.HasPrefix(p, "/assets"), strings.HasPrefix(p, "/companies"), strings.HasPrefix(p, "/sync"):

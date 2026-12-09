@@ -285,6 +285,7 @@ WHERE subscription_id=$1 AND space_id=$2 AND status='running' AND id<>$3`, sub.I
 	skippedReviewed := 0
 	skippedDuplicate := 0
 	skippedExcluded := 0
+	skippedFiltered := 0
 	if collectErr != nil {
 		status = "error"
 		errText = collectErr.Error()
@@ -312,6 +313,11 @@ WHERE subscription_id=$1 AND space_id=$2 AND status='running' AND id<>$3`, sub.I
 					skippedExcluded++
 					continue
 				}
+				// 质量闸门拒收（通配假主机/空壳/占位域）：属预期过滤，不算失败。
+				if db.IsAssetFiltered(ingestErr) {
+					skippedFiltered++
+					continue
+				}
 				exec.Logs = append(exec.Logs, fmt.Sprintf("资产 %s 入库失败: %v", key, ingestErr))
 				continue
 			}
@@ -329,6 +335,10 @@ WHERE subscription_id=$1 AND space_id=$2 AND status='running' AND id<>$3`, sub.I
 			}
 		}
 		exec.AssetsNew = newCount
+		if skippedFiltered > 0 {
+			exec.Logs = append(exec.Logs, fmt.Sprintf(
+				"按质量规则过滤 %d 个垃圾资产（通配假主机/边缘空壳/占位域），未写入资产库与空间", skippedFiltered))
+		}
 		if skippedExcluded > 0 {
 			exec.Logs = append(exec.Logs, fmt.Sprintf(
 				"按排除规则跳过 %d 个资产：所属根域或 IP 已被人工排除，不入库、不建任务", skippedExcluded))

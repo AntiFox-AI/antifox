@@ -657,6 +657,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/assets/export", s.exportAssets)
 	mux.HandleFunc("POST /api/assets", s.insertAssets)
 	mux.HandleFunc("DELETE /api/assets", s.deleteAssets)
+	// 入库质量闸门：被拒收的垃圾资产台账（只读，asset:read 即可）
+	mux.HandleFunc("GET /api/assets/filtered", s.listFilteredAssets)
+	// 存量垃圾清理：与批量移除同一套预览 + 令牌确认（preview=asset:read，remove=asset:delete）
+	mux.HandleFunc("POST /api/assets/quality-cleanup/preview", s.previewQualityCleanup)
+	mux.HandleFunc("POST /api/assets/quality-cleanup/remove", s.cleanupQuality)
 	mux.HandleFunc("POST /api/assets/root-domains/preview", s.previewAssetDomainRemoval)
 	mux.HandleFunc("POST /api/assets/root-domains/remove", s.removeAssetRootDomains)
 	mux.HandleFunc("GET /api/assets/root-domain-exclusions", s.listRootDomainExclusions)
