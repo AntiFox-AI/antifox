@@ -7,7 +7,11 @@ const isExport = process.env.NEXT_EXPORT === "1";
 const isMock = process.env.NEXT_PUBLIC_MOCK === "1";
 
 const nextConfig = {
-  reactCompiler: true,
+  // React Compiler 只在生产构建期开启；dev 下开着会让每个组件首次编译/渲染明显变慢。
+  reactCompiler: process.env.NODE_ENV === "production",
+  // 注意：不要在这里设 turbopack.root。Next 16 的 next/font/google 加载器在工作区根
+  // 与 dev 推断根不一致时会抛 "adapterFn is not a function"，整站 500。
+  // 工作区根那点收益远不如把整站搞挂的代价。
   // 允许从局域网 IP 访问 dev 资源（HMR），按需增删。
   // dev 阶段放开任意 IPv4 来源访问 /_next/* 与 HMR（局域网 IP 变动也不受影响）。
   // 注意：Next 出于安全禁止裸 "*"，需用分段通配；"*.*.*.*" 匹配任意 IPv4。

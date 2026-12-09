@@ -3,11 +3,7 @@ package db
 import "testing"
 
 func TestTaskLifecycleAndDeleteCascade(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
-	}
-	defer d.Close()
+	d := openIsolatedTestDB(t)
 
 	tk, err := d.CreateTask("迁移测试", "迁移测试", "目标X", "", nil, 0)
 	if err != nil {

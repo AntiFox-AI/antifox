@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"antifox/agent"
 	"antifox/db"
 	"antifox/intercept"
 )
@@ -21,7 +22,7 @@ import (
 // (no per-conversation SSE broadcaster needed).
 
 func (s *Server) pgListConversations(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -34,7 +35,7 @@ func (s *Server) pgListConversations(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -106,7 +107,7 @@ func (s *Server) pgUpdateConversation(w http.ResponseWriter, r *http.Request) {
 
 // convByID resolves the {id} path value to a conversation (404 if absent).
 func (s *Server) convByID(w http.ResponseWriter, r *http.Request) (*db.DB, *db.Conversation, bool) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return nil, nil, false
 	}
@@ -286,7 +287,7 @@ func (s *Server) runConversation(c *db.Conversation, msg, busyKey string, admin 
 func (s *Server) runConversationSync(c *db.Conversation, msg, busyKey string, admin bool) {
 	// Per-run cancellable context so a manual stop (pgStopConversation) can abort
 	// just this session. Registered under chatMu so the stop handler can find it.
-	ctx, cancel := context.WithCancel(intercept.WithConvID(context.WithValue(s.ctx, adminRunCtxKey, admin), c.ID))
+	ctx, cancel := context.WithCancel(intercept.WithConvID(agent.WithSpace(context.WithValue(s.ctx, adminRunCtxKey, admin), c.SpaceID), c.ID))
 	s.chatMu.Lock()
 	s.chatCancel[busyKey] = cancel
 	s.chatMu.Unlock()
@@ -306,7 +307,7 @@ func (s *Server) runConversationSync(c *db.Conversation, msg, busyKey string, ad
 	if ca == nil {
 		return
 	}
-	pg := s.m.pg
+	pg := s.m.pg.ForSpace(c.SpaceID)
 	maxTurns := s.agentMaxTurns(c.AgentKey)
 	maxDuration := time.Duration(s.agentRunSeconds(c.AgentKey)) * time.Second
 	webSearch := false
@@ -332,12 +333,23 @@ func (s *Server) runConversationSync(c *db.Conversation, msg, busyKey string, ad
 // agent queue up and run one at a time (FIFO) — the next only starts after the
 // previous conversation finishes. Distinct agents still run concurrently. taskID +
 // mergeable let the drainer coalesce same-task event triggers before a run starts.
-func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64, mergeable bool) {
+func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64, mergeable bool, spaceIDs ...int64) {
 	if s.m.pg == nil || s.chatAgentRef() == nil {
 		return
 	}
+	spaceID := int64(1)
+	if len(spaceIDs) > 0 && spaceIDs[0] > 0 {
+		spaceID = spaceIDs[0]
+	}
+	if taskID > 0 {
+		t, ok := s.m.Task(strconv.FormatInt(taskID, 10))
+		if !ok {
+			return
+		}
+		spaceID = t.SpaceID
+	}
 	s.queueMu.Lock()
-	s.triggerQ[agentKey] = append(s.triggerQ[agentKey], triggeredRun{agentKey: agentKey, title: title, message: message, taskID: taskID, mergeable: mergeable})
+	s.triggerQ[agentKey] = append(s.triggerQ[agentKey], triggeredRun{agentKey: agentKey, title: title, message: message, taskID: taskID, mergeable: mergeable, spaceID: spaceID})
 	depth := len(s.triggerQ[agentKey])
 	if !s.triggerRun[agentKey] {
 		s.triggerRun[agentKey] = true
@@ -381,7 +393,7 @@ func (s *Server) nextTriggerRun(agentKey string) triggeredRun {
 	group := []triggeredRun{head}
 	rest := q[:0:0] // keep non-matching items in order
 	for _, it := range q[1:] {
-		if it.mergeable && it.taskID == head.taskID {
+		if it.mergeable && it.taskID == head.taskID && it.spaceID == head.spaceID {
 			group = append(group, it)
 		} else {
 			rest = append(rest, it)
@@ -408,6 +420,7 @@ func mergeTriggeredRuns(items []triggeredRun) triggeredRun {
 		title:     fmt.Sprintf("合并触发 · task#%d · %d 条", first.taskID, len(items)),
 		message:   b.String(),
 		taskID:    first.taskID,
+		spaceID:   first.spaceID,
 		mergeable: true,
 	}
 }
@@ -421,7 +434,7 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 			log.Printf("[trigger] run for %s panicked: %v", item.agentKey, r)
 		}
 	}()
-	pg := s.m.pg
+	pg := s.m.pg.ForSpace(item.spaceID)
 	c, err := pg.CreateConversation(item.agentKey, firstLine(item.title, 60), nil)
 	if err != nil {
 		log.Printf("[trigger] create conversation for %s failed: %v", item.agentKey, err)

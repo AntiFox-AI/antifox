@@ -24,9 +24,100 @@ var catastrophicBash = []*regexp.Regexp{
 	regexp.MustCompile(`\bdd\b[^\n]*\bof=/dev/(sd|nvme|hd)`),                                       // overwrite a disk
 }
 
+// dbAccessBash matches commands that reach the platform's OWN PostgreSQL directly.
+//
+// 为什么必须硬拦（实测事故）：空间 6 的 worker 为了拿目标清单，直接用
+//
+//	export PGPASSWORD=...; psql -h 127.0.0.1 -U antifox -d antifox -c "select ... from assets ..."
+//
+// 查了库——那条 SQL 没有 space_id 条件，一次读到**全部空间** 12,176 条资产
+// （本空间只有 5,312 条），于是把空间 3 的腾讯目标 ovm.cloud.tencent.com 当成自己的目标扫了，
+// 漏洞记进了错误的空间。空间的隔离必须由平台工具（list_assets 等）保证，
+// 不能让模型用 shell 绕过；平台自身的自定义工具走 RunCommand 不经过这里，不受影响。
+var dbAccessBash = []*regexp.Regexp{
+	// 命令位置上的数据库客户端（允许前面带 VAR=VAL 赋值，如 `PGPASSWORD=x psql ...`）。
+	// 只在命令位置匹配，避免把 `grep "psql" README` 这种**提到**工具名误拦。
+	regexp.MustCompile(`(^|[;&|(]|\$\(|\n)\s*([A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(psql|pg_dump|pg_restore|pg_ctl)\b`),
+	// 平台库口令变量与 DSN：无论出现在哪都是直连信号
+	regexp.MustCompile(`\bPGPASSWORD\s*=`),
+	regexp.MustCompile(`\bpostgres(ql)?://`),
+}
+
 // disallowedAutoBackground lists commands that must never be silently moved to
 // the background on timeout.
 var disallowedAutoBackground = []string{"sleep"}
+
+// bashWritePatterns 命中即视为「有副作用」，不允许与其他工具并行执行。
+//
+// 为什么要这个判据：一轮里并行发多条 Bash 是省 token 的关键（每条命令都要把整段
+// 上下文重发一遍，实测平均 7 万 token/次）。但 Bash 默认 fail-closed 是"不可并发"，
+// 于是即使模型一轮发了 5 条，也只能串行——省了 token 但没省墙钟时间，而且并发配额
+// 形同虚设。这里按「命令是否可能写盘/改状态」放行：纯侦察读命令（curl/dig/cat/grep…）
+// 并行，任何写操作保持独占。
+//
+// 宁可判保守：识别不出安全的就走独占，不会出现两个命令同时写同一个文件的竞态。
+var bashWritePatterns = []*regexp.Regexp{
+	regexp.MustCompile(`\btee\b`), // tee 写文件
+	regexp.MustCompile(`\b(rm|mv|cp|mkdir|rmdir|touch|chmod|chown|ln|dd|truncate|install)\b`),
+	regexp.MustCompile(`\bsed\b[^|;]*\s-i`), // sed -i 原地改文件
+	regexp.MustCompile(`\bgit\s+(add|commit|push|checkout|reset|clean|apply|merge|rebase)\b`),
+	regexp.MustCompile(`\b(apt|apt-get|yum|dnf|pip3?|npm|pnpm|yarn|gem|cargo)\s+(install|add|i|update|remove|uninstall)\b`),
+	regexp.MustCompile(`\bgo\s+(build|install|mod)\b`),
+	regexp.MustCompile(`\b(python3?|bash|sh|zsh|node|perl|ruby)\s+[^\s|]`), // 跑脚本：脚本可能写盘
+	regexp.MustCompile(`\b(kill|pkill|killall|systemctl|service|docker|podman)\b`),
+	regexp.MustCompile(`\bcurl\b[^|;]*\s(-o|-O|--output)\b`), // curl 落盘
+	regexp.MustCompile(`\bwget\b`),
+	regexp.MustCompile(`\b(nc|ncat|socat)\b[^|;]*\s-[a-zA-Z]*[le][a-zA-Z]*`), // 起监听/反弹（-l/-e 可能夹在组合参数里）
+}
+
+// hasWriteRedirect 判断命令里是否存在「写向磁盘」的输出重定向。
+//
+// 单独写成函数而不是正则：Go 的 regexp 不支持负向前瞻 (?!)，无法用一条正则表达
+// 「有 > 但不是 >/dev/null」。而 2>/dev/null 是侦察命令里极常见的写法，
+// 简单地把所有 > 都判成写操作会让绝大多数 curl/dig 命令失去并行能力。
+func hasWriteRedirect(cmd string) bool {
+	for i := 0; i < len(cmd); i++ {
+		if cmd[i] != '>' {
+			continue
+		}
+		j := i
+		for j < len(cmd) && cmd[j] == '>' {
+			j++
+		}
+		tail := strings.TrimLeft(cmd[j:], " \t")
+		if strings.HasPrefix(tail, "/dev/null") {
+			i = j // 丢弃到 /dev/null（常见于 2>/dev/null），继续找下一个
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// bashConcurrent 决定一条 Bash 命令能否与其他工具并行。
+// 未解析出 command 时按不可并发处理（fail-closed）。
+func bashConcurrent(in json.RawMessage) bool {
+	var a struct {
+		Command         string `json:"command"`
+		RunInBackground bool   `json:"run_in_background"`
+	}
+	if err := json.Unmarshal(in, &a); err != nil {
+		return false
+	}
+	cmd := strings.TrimSpace(a.Command)
+	if cmd == "" || a.RunInBackground {
+		return false // 后台任务会长期占用，不给并发
+	}
+	if hasWriteRedirect(cmd) {
+		return false
+	}
+	for _, re := range bashWritePatterns {
+		if re.MatchString(cmd) {
+			return false
+		}
+	}
+	return true
+}
 
 // NewBash builds the Bash tool: run a shell command with a timeout, optionally in
 // the background.
@@ -36,7 +127,8 @@ func NewBash() CoreTool {
 		"timeout_ms": map[string]any{"type": "integer", "description": "Timeout in ms (default 120000, max 600000)."},
 	}
 	desc := "Executes a shell command in the working directory and returns combined stdout and stderr. Use for running tests, builds, package managers, and git. Prefer the dedicated file tools for file work."
-	prompt := "The command runs through the shell, so you are not limited to one command: chain steps with && or ;, use pipes, and pass multi-line scripts or heredocs. For anything beyond a simple one-liner — loops, parsing, string/JSON handling, HTTP logic, computation — prefer writing a short script (Python, Node, shell, etc.) and executing it (e.g. via a heredoc or by writing a file then running it) rather than forcing everything into a single command. A timeout (default 120s, max 600s) applies. Avoid commands needing interactive input."
+	prompt := "The command runs through the shell, so you are not limited to one command: chain steps with && or ;, use pipes, and pass multi-line scripts or heredocs. For anything beyond a simple one-liner — loops, parsing, string/JSON handling, HTTP logic, computation — prefer writing a short script (Python, Node, shell, etc.) and executing it (e.g. via a heredoc or by writing a file then running it) rather than forcing everything into a single command. A timeout (default 120s, max 600s) applies. Avoid commands needing interactive input. " +
+		"**Independent commands: issue them as MULTIPLE Bash tool calls in the SAME turn (they run in parallel) instead of one call per turn.** Every extra turn re-sends the entire conversation, so one-command-per-turn is the single biggest waste. Only split across turns when a later command needs an earlier result; otherwise batch all of them now."
 	if !BackgroundTasksDisabled() {
 		props["run_in_background"] = map[string]any{
 			"type":        "boolean",
@@ -54,8 +146,28 @@ func NewBash() CoreTool {
 			"required":   []any{"command"},
 		},
 		Permissions: bashPermissions,
+		Concurrent:  bashConcurrent, // 只读命令可并行；写操作独占（见 bashWritePatterns）
 		Run:         runBash,
 	})
+}
+
+// isDBAccessBash reports whether the command tries to talk to the platform DB directly.
+func isDBAccessBash(command string) bool {
+	for _, re := range dbAccessBash {
+		if re.MatchString(command) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCatastrophicBash(command string) bool {
+	for _, re := range catastrophicBash {
+		if re.MatchString(command) {
+			return true
+		}
+	}
+	return false
 }
 
 func bashPermissions(_ context.Context, input json.RawMessage, _ permission.Context) permission.Decision {
@@ -63,12 +175,31 @@ func bashPermissions(_ context.Context, input json.RawMessage, _ permission.Cont
 		Command string `json:"command"`
 	}
 	_ = json.Unmarshal(input, &in)
-	for _, re := range catastrophicBash {
-		if re.MatchString(in.Command) {
-			return permission.Denied("denied: command appears irreversibly destructive and is blocked by the safety floor")
-		}
+	if isCatastrophicBash(in.Command) {
+		return permission.Denied("denied: command appears irreversibly destructive and is blocked by the safety floor")
+	}
+	if isDBAccessBash(in.Command) {
+		return permission.Denied("denied: 直接访问平台数据库被禁止（会绕过空间隔离，读到其它空间的数据）。" +
+			"要查资产/事实/漏洞请用 list_assets / list_facts / list_findings 等工具，它们会自动限定在当前空间。")
 	}
 	return permission.AskUser("run shell command: " + in.Command)
+}
+
+// RunCommand executes a shell command synchronously up to timeout, inheriting
+// safety floor checks, WorkingDir, proxy Env, and output spill without Bash's
+// 120s auto-backgrounding or 600s interactive ceiling. Custom `command` tools
+// rely on this so their configured exec.timeout_ms actually governs execution.
+func RunCommand(ctx context.Context, tc *ToolContext, command string, timeout time.Duration) (Result, error) {
+	if strings.TrimSpace(command) == "" {
+		return Errorf("Error: command is required"), nil
+	}
+	if isCatastrophicBash(command) {
+		return Errorf("denied: command appears irreversibly destructive and is blocked by the safety floor"), nil
+	}
+	if timeout <= 0 {
+		timeout = 120 * time.Second
+	}
+	return runBashSync(ctx, tc, command, timeout)
 }
 
 func runBash(ctx context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {

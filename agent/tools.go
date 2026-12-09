@@ -7,9 +7,9 @@ import (
 	"strconv"
 	"strings"
 
+	"antifox/db"
 	acperm "antifox/engine/permission"
 	actool "antifox/engine/tool"
-	"antifox/db"
 	"antifox/knowledge"
 )
 
@@ -82,6 +82,17 @@ type ToolSet struct {
 	// links without view-time guessing). Input = the raw reproduction JSON; returns the
 	// same shape with each step's exchange_id filled where it matched. nil = skip.
 	resolveTraffic func(taskID int64, repro json.RawMessage) json.RawMessage
+	// proxyAddr / proxyCACert mirror the worker's recording/egress proxy so tools
+	// making direct HTTP requests (e.g. xss_verify) also flow through the proxy and
+	// get recorded into traffic instead of bypassing it.
+	proxyAddr   string
+	proxyCACert string
+}
+
+// SetProxy configures the HTTP proxy and optional PEM CA cert used by network tools.
+func (t *ToolSet) SetProxy(addr, caCert string) {
+	t.proxyAddr = addr
+	t.proxyCACert = caCert
 }
 
 // SetNotify wires the planner-wake callback (see ToolSet.notify). Set by callers
@@ -337,7 +348,53 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			}
 			recentFacts = append(recentFacts, m)
 		}
-		out["recent_facts"] = recentFacts // 最近事实的 {id, summary, from_intent, confidence?}，详情/证据用 node_detail(id)
+		// R5 假设/事实分栏：把「已观测」与「仅推断」分开给，planner 不必自己再从
+		// confidence 字段里分辨。inferred 的否定结论尤其不能当铁案。
+		var observedFacts, inferredFacts []map[string]any
+		for _, m := range recentFacts {
+			if c, _ := m["confidence"].(string); c == "inferred" {
+				if len(inferredFacts) < 10 {
+					inferredFacts = append(inferredFacts, m)
+				}
+			} else if len(observedFacts) < 10 {
+				observedFacts = append(observedFacts, m)
+			}
+		}
+		out["observed_facts"] = observedFacts // 已观测（observed 或无标注）：可当事实依赖
+		out["inferred_facts"] = inferredFacts // 待验证假设（inferred）：只能当线索，别当铁案
+		out["observed_fact_count"] = len(observedFacts)
+		out["inferred_fact_count"] = len(inferredFacts)
+		out["recent_facts"] = recentFacts // 兼容保留：最近事实的 {id, summary, from_intent, confidence?}
+
+		// R1 失败账本摘要：每行 ~80 字，按 host×technique 聚合、次数降序。
+		// 这是"别重复探已死的方向"的低成本入口——比让 planner 翻几十条 fact 可靠得多。
+		if t.ts != nil {
+			if digest, derr := t.ts.AttemptDigest(15); derr == nil && len(digest) > 0 {
+				out["recent_failures"] = digest
+			}
+			if stats, serr := t.ts.AttemptStats(); serr == nil && len(stats) > 0 {
+				out["attempts_by_outcome"] = stats
+			}
+			// R2 利用原语计数：让 planner 一眼看到"手上还有多少可用原料"。
+			if n, _, perr := t.ts.PrimitiveCount(5); perr == nil {
+				out["primitives"] = n
+			}
+			// R4 阶段核算：按 phase 统计开放+运行中的意图，暴露"重打轻验"的结构性偏差。
+			if phases, perr := t.ts.IntentPhaseCounts(); perr == nil && len(phases) > 0 {
+				out["intents_by_phase"] = phases
+			}
+		}
+		// 空间里挂着等条件的线索/半条链 —— 跨任务累积的"重启点"。
+		//
+		// 为什么要自动注入、而不是让 planner 调 list_research：
+		// 实测 planner 历史上只主动调用过 14 次，而 worker 写了 122 条。
+		// 写进去的多、读回来的少，"等条件成熟再打"这条链就断了。
+		// 注摘要（非全文）控在 ~1.5K token，需要细节再 list_research(id)。
+		if t.ts != nil && t.ts.DB() != nil {
+			if clues, err := t.ts.DB().ActivatableClues(15); err == nil && len(clues) > 0 {
+				out["activatable_clues"] = clues
+			}
+		}
 		// the original task (root) so the planner always has it, not just the
 		// decomposed goals.
 		if description, goal, err := t.ts.Root(); err == nil {
@@ -369,6 +426,122 @@ func compactFinding(n *db.Node) map[string]any {
 	return m
 }
 
+// recordAttempt 记录一次「试过但没成」的尝试。
+//
+// 与 record_fact 的分工：fact 是**结论**（含否定结论），attempt 是**过程**。
+// 单独记录的价值在于可按 host×technique 聚合——实测同类方向被反复重派，
+// 聚合摘要注入后规划者能直接看到"这条线已经试过 N 次、结论是 X"。
+func (t *ToolSet) recordAttempt() actool.CoreTool {
+	return writeTool("record_attempt", "记录一次【试过但没成】的尝试（失败/被条件卡住/否证/部分成功）。\n"+
+		"与 record_fact 的分工：record_fact 写**结论**，record_attempt 写**过程**。\n"+
+		"典型场景：端口关闭、参数不可注入、路径 403/404、需要凭据但拿不到、扫描超时无产出、重试仍失败。\n"+
+		"**一定要填 host 和 technique**：系统会按 host×technique 聚合成摘要注入给规划者，"+
+		"让它不再重复派同样的活。",
+		obj(map[string]any{
+			"host":      str("目标主机/域名（必填，用于聚合去重）"),
+			"technique": str("尝试的手法（必填）：如 port_scan / dir_fuzz / sqli_probe / js_harvest / subdomain_enum"),
+			"target":    str("具体目标：URL/端口/参数（可选）"),
+			"outcome":   str("failed（试了没成）| blocked（缺条件卡住）| negative（确认不存在）| partial（部分成功）"),
+			"note":      str("一句话说明结论（如 全端口关闭 / 403 WAF 拦截 / 无反射）"),
+			"evidence":  str("一行关键证据（命令+关键输出）"),
+			"intent_id": idp("产生本次尝试的意图 id"),
+		}),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			if t.ts == nil {
+				return actool.Errorf("record_attempt 需要任务上下文"), nil
+			}
+			var a AttemptItem
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("参数解析失败: " + err.Error()), nil
+			}
+			if strings.TrimSpace(a.Host) == "" && strings.TrimSpace(a.Technique) == "" {
+				return actool.Errorf("host 与 technique 至少填一个（否则无法聚合去重）"), nil
+			}
+			// intent_id 是弱引用：写错/抄成别的空间的 id 时，不能因此丢掉整条失败记录
+			// （失败账本的价值就是"下次别再烧同一条线"，记录丢掉比引用不精确更糟）。
+			// 这里降级为"丢弃引用 + 仍记录"，并明确告诉模型哪个 id 无效。
+			intentID := pid(a.IntentID)
+			warn := ""
+			if intentID > 0 {
+				ok, verr := t.ts.IntentBelongsTo(intentID)
+				if verr == nil && !ok {
+					warn = fmt.Sprintf("（intent_id %d 不属于本任务/空间，已忽略该字段但仍记录尝试）", intentID)
+					intentID = 0
+				}
+			}
+			n, err := t.ts.RecordAttempts([]db.Attempt{{
+				IntentID: intentID, Host: a.Host, Technique: a.Technique,
+				Target: a.Target, Outcome: a.Outcome, Note: a.Note, Evidence: a.Evidence,
+			}})
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			return actool.Text(fmt.Sprintf("attempt recorded: %d%s", n, warn)), nil
+		})
+}
+
+// AttemptItem 是 record_attempt 的入参。
+type AttemptItem struct {
+	Host      string          `json:"host"`
+	Technique string          `json:"technique"`
+	Target    string          `json:"target"`
+	Outcome   string          `json:"outcome"`
+	Note      string          `json:"note"`
+	Evidence  string          `json:"evidence"`
+	IntentID  json.RawMessage `json:"intent_id"`
+}
+
+// listAttempts 查询失败账本明细（排查「这条线到底试过什么」）。
+func (t *ToolSet) listAttempts() actool.CoreTool {
+	return readTool("list_attempts", "查【失败尝试】明细：哪些 host 用哪些手法试过、结论是什么。用于回答「这条线是不是已经试过了」——避免重复派意图。",
+		obj(map[string]any{
+			"host":      str("按主机过滤（可选）"),
+			"technique": str("按手法过滤（可选）"),
+			"outcome":   str("failed|blocked|negative|partial（可选）"),
+			"limit":     intp("返回上限，默认 30"),
+		}),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			if t.ts == nil {
+				return actool.Errorf("list_attempts 需要任务上下文"), nil
+			}
+			var a struct {
+				Host, Technique, Outcome string
+				Limit                    int
+			}
+			_ = json.Unmarshal(in, &a)
+			rows, err := t.ts.ListAttempts(a.Host, a.Technique, a.Outcome, a.Limit)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			return jsonResult(map[string]any{"count": len(rows), "attempts": rows})
+		})
+}
+
+// listPrimitives 查本空间已登记的利用原语（认 A 打 B 的原料）。
+func (t *ToolSet) listPrimitives() actool.CoreTool {
+	return readTool("list_primitives", "查【利用原语】：已发现的凭据/token/可写路径/SSRF 入口/上传绕过等可直接复用的原料。"+
+		"这些是从「已验证发现」里提炼的、可用于攻击其它系统的东西——规划「认 A 打 B」前先查这里。",
+		obj(map[string]any{
+			"type":  str("按类型过滤：credential|token|writable_path|ssrf_endpoint|upload_bypass|other（可选）"),
+			"limit": intp("返回上限，默认 30"),
+		}),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			if t.ts == nil {
+				return actool.Errorf("list_primitives 需要任务上下文"), nil
+			}
+			var a struct {
+				Type  string `json:"type"`
+				Limit int    `json:"limit"`
+			}
+			_ = json.Unmarshal(in, &a)
+			rows, err := t.ts.ListPrimitives(a.Type, a.Limit)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			return jsonResult(map[string]any{"count": len(rows), "primitives": rows})
+		})
+}
+
 func (t *ToolSet) listFindings() actool.CoreTool {
 	return readTool("list_findings", "列【确认漏洞】(紧凑：id+task_id+intent_id+vulnclass+severity+摘要+状态)。task_id=该漏洞所属任务, intent_id=产生它的意图。这里只有漏洞,不含普通探索事实(那是 list_facts)。详情用 node_detail(id)。",
 		obj(map[string]any{}),
@@ -390,15 +563,42 @@ func (t *ToolSet) listFindings() actool.CoreTool {
 }
 
 func (t *ToolSet) listFacts() actool.CoreTool {
-	return readTool("list_facts", "列【探索事实/结论】(紧凑：id+摘要+状态),即 worker 按意图探出的结论(含'端口关闭/不可注入'等否定结论)。详情用 node_detail(id)。漏洞看 list_findings。",
-		obj(map[string]any{}),
-		func(context.Context, json.RawMessage) (actool.Result, error) {
-			f, _ := t.ts.ListByKind(db.KindFact, 500)
+	return readTool("list_facts", "列【探索事实/结论】(紧凑：id+摘要+状态),即 worker 按意图探出的结论(含'端口关闭/不可注入'等否定结论)。"+
+		"默认只返回最近的 limit 条（默认 50，上限 500）——一次拉全部会把上下文撑大，而事实会随任务增长到几百上千条。"+
+		"详情用 node_detail(id)。漏洞看 list_findings。",
+		obj(map[string]any{
+			"limit": intp("返回最近多少条，默认 50（上限 500）"),
+		}),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				Limit int `json:"limit"`
+			}
+			_ = json.Unmarshal(in, &a)
+			limit := a.Limit
+			if limit <= 0 {
+				limit = 50
+			}
+			if limit > 500 {
+				limit = 500
+			}
+			all, _ := t.ts.ListByKind(db.KindFact, 500)
+			total := len(all)
+			f := all
+			if len(f) > limit {
+				f = f[:limit]
+			}
 			out := make([]map[string]any, 0, len(f))
 			for _, n := range f {
 				out = append(out, compactNode(n))
 			}
-			return jsonResult(out)
+			// 明确告知"只给了多少 / 总共多少"，让模型知道自己看到的是局部，
+			// 别把"最近 50 条里没有"当成"整图没有"。
+			return jsonResult(map[string]any{
+				"total":    total,
+				"returned": len(out),
+				"facts":    out,
+				"hint":     "只列最近一部分；需要更早的事实请调大 limit 或用 node_detail(id) 精读。",
+			})
 		})
 }
 
@@ -433,6 +633,15 @@ type intentItem struct {
 	AssetIDs  []json.RawMessage `json:"asset_ids"`
 	ParentIDs []json.RawMessage `json:"parent_ids"`
 	Priority  int               `json:"priority"`
+	// 意图类型：只有显式 test 才可驱动 reviewed_at 覆盖标记；默认 collection，fail closed。
+	IntentType string `json:"intent_type"`
+	// R4 阶段标签：让规划者能核算"打/验/绕/收"各阶段的覆盖，暴露重打轻验的结构性偏差。
+	Phase string `json:"phase"`
+}
+
+// validIntentPhases 是允许的阶段取值（空 = 未标注）。
+var validIntentPhases = map[string]bool{
+	"recon": true, "attack": true, "verify": true, "bypass": true, "consolidate": true,
 }
 
 // addOneIntent 创建一条意图节点并连上游血缘，返回 id。
@@ -460,8 +669,25 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	}
 	anchors := pidList(it.AssetIDs)
 	payload := map[string]any{"summary": it.Summary}
+	intentType := strings.ToLower(strings.TrimSpace(it.IntentType))
+	if intentType == "" {
+		intentType = "collection" // fail closed: 未分类的新意图默认不得写 reviewed_at
+	}
+	if intentType != "collection" && intentType != "test" {
+		return 0, fmt.Errorf("intent_type 只能是 collection/test，收到 %q", it.IntentType)
+	}
+	if intentType == "test" && len(anchors) == 0 {
+		return 0, fmt.Errorf("intent_type=test 必须至少锚定一个 asset_id；纯信息收集请使用 collection")
+	}
+	payload["intent_type"] = intentType
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors
+	}
+	if ph := strings.ToLower(strings.TrimSpace(it.Phase)); ph != "" {
+		if !validIntentPhases[ph] {
+			return 0, fmt.Errorf("phase 只能是 recon/attack/verify/bypass/consolidate，收到 %q", it.Phase)
+		}
+		payload["phase"] = ph
 	}
 	id, err := t.ts.AddIntent(payload, priority, anchors, "planner")
 	if err != nil {
@@ -484,14 +710,16 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 }
 
 func (t *ToolSet) addIntent() actool.CoreTool {
-	return writeTool("add_intent", "生成【探索方向】写入 frontier，并连入探索链路。意图是开放的探索方向，不是固定类型——用 summary 一句话自由描述要探索/验证/利用什么。\n"+
+	return writeTool("add_intent", "生成【探索方向】写入 frontier，并连入探索链路。每条意图必须先区分类型：collection=信息收集/资产发现/测绘（默认，不会标资产已测）；test=对资产执行安全测试/验证（只有这一类意图完成后才可能标记 reviewed_at）。phase 是独立阶段标签，不能替代 intent_type。\n"+
 		"★优先批量：一轮筛出的多个新方向放进 intents 数组一次提交（比逐条调用省往返）。返回 ids 数组，与 intents 等长同序（失败项 id=0，详情见 errors）。单条则省略 intents 直接给顶层 summary。",
 		obj(map[string]any{
-			"intents":    map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/asset_ids/parent_ids/priority）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
-			"summary":    str("[单条] 一句话描述这个探索方向：做什么+为什么。已写清方向即可，不依赖资产 id。"),
-			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（**尽量传**，0/1/多个；是 list_assets 返回的资产 id，不是探索节点 id）：这条探索方向针对哪些资产（站点/接口/参数/主机等）。只要方向围绕某些具体资产就务必传上——它是「这条探索打哪些目标」的结构化标记，用于覆盖去重、把意图连入资产链路。仅当纯全局侦察、确实没有具体目标资产时才留空。"},
-			"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
-			"priority":   intp("优先级 0-10，默认5"),
+			"intents":     map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/asset_ids/parent_ids/priority）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
+			"summary":     str("[单条] 一句话描述这个探索方向：做什么+为什么。已写清方向即可，不依赖资产 id。"),
+			"asset_ids":   map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（**尽量传**，0/1/多个；是 list_assets 返回的资产 id，不是探索节点 id）：这条探索方向针对哪些资产（站点/接口/参数/主机等）。只要方向围绕某些具体资产就务必传上——它是「这条探索打哪些目标」的结构化标记，用于覆盖去重、把意图连入资产链路。仅当纯全局侦察、确实没有具体目标资产时才留空。"},
+			"parent_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
+			"priority":    intp("优先级 0-10，默认5"),
+			"intent_type": str("必填：collection=仅信息收集/资产发现，不标记已测试；test=明确执行漏洞/安全测试或验证。不得因已登记资产、可访问性探测、技术指纹收集而标 test。"),
+			"phase":       str("阶段标签（可选但强烈建议）：recon=侦察 / attack=打点 / verify=验证已确认候选 / bypass=绕过遮挡面 / consolidate=收口欠账。系统按阶段核算覆盖度，缺 verify 会暴露\"重打轻验\"。"),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -593,6 +821,87 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 
 // --- worker write tools ---
 
+// classifyEvidence 判定一条漏洞证据是否可机器复核。
+//
+// 判定标准必须严格：**请求行 + 响应状态行同时存在**才算 machine_verified。
+// 早期版本只要文本里出现 "GET /" 或 "HTTP/" 就判 verified，结果"我试了 GET /admin
+// 返回 403"这种纯叙述也能进客户报告——这等于把验证铁律架空。
+// 现在的口径与历史数据回填 SQL 完全一致（都要求两侧报文），避免代码与数据两套标准。
+func classifyEvidence(evidence string, repro json.RawMessage) string {
+	if len(repro) > 2 {
+		var r struct {
+			Steps []struct {
+				Request  string `json:"request"`
+				Response string `json:"response"`
+			} `json:"steps"`
+		}
+		if json.Unmarshal(repro, &r) == nil {
+			for _, st := range r.Steps {
+				if hasHTTPRequestLine(st.Request) && hasHTTPStatusLine(st.Response) {
+					return db.EvidenceMachineVerified
+				}
+			}
+		}
+	}
+	if hasHTTPRequestLine(evidence) && hasHTTPStatusLine(evidence) {
+		return db.EvidenceMachineVerified
+	}
+	return db.EvidenceTextOnly
+}
+
+// hasHTTPRequestLine 判断文本里是否有真正的 HTTP 请求行
+// （METHOD /path HTTP/x.y，或直接带 HTTP/ 版本的请求行；不含"HTTP 状态码"这类叙述）。
+func hasHTTPRequestLine(s string) bool {
+	if !strings.Contains(s, "HTTP/") {
+		return false
+	}
+	low := strings.ToLower(s)
+	for _, m := range []string{"get /", "post /", "put /", "delete /", "patch /", "head /", "options /", "trace /", "connect "} {
+		if strings.Contains(low, m) {
+			return true
+		}
+	}
+	// 兜底：整段报文里出现 " HTTP/1.x" / " HTTP/2" 视为含请求行。
+	return strings.Contains(s, " HTTP/1.") || strings.Contains(s, " HTTP/2")
+}
+
+// hasHTTPStatusLine 判断文本里是否有 HTTP 响应状态行（HTTP/x.y + 1xx–5xx 状态码）。
+// 只认"版本号后跟空白再跟三位状态码"，避免把 "HTTP/1.1 200 OK" 之外的叙述误判。
+func hasHTTPStatusLine(s string) bool {
+	for i := 0; ; {
+		j := strings.Index(s[i:], "HTTP/")
+		if j < 0 {
+			return false
+		}
+		k := i + j + len("HTTP/")
+		start := k
+		for k < len(s) && ((s[k] >= '0' && s[k] <= '9') || s[k] == '.') {
+			k++
+		}
+		if k == start { // "HTTP/" 后面不是版本号
+			i = k
+			if i >= len(s) {
+				return false
+			}
+			continue
+		}
+		for k < len(s) && (s[k] == ' ' || s[k] == '\t') {
+			k++
+		}
+		if k+2 < len(s) && s[k] >= '1' && s[k] <= '5' &&
+			s[k+1] >= '0' && s[k+1] <= '9' && s[k+2] >= '0' && s[k+2] <= '9' &&
+			(k+3 == len(s) || !isASCIIDigit(s[k+3])) {
+			return true
+		}
+		i = k
+		if i >= len(s) {
+			return false
+		}
+	}
+}
+
+func isASCIIDigit(c byte) bool { return c >= '0' && c <= '9' }
+
 func (t *ToolSet) addFinding() actool.CoreTool {
 	return writeTool("report_finding", "发现漏洞、或证实暴露类风险时必须调用该工具!记录一个确认的漏洞、或已证实的暴露/信息泄露风险（未授权可达的敏感/管理/调试接口、Swagger/配置/备份公开、敏感数据泄露等——实际访问到且有响应证据即算已确认）。在任务上下文中 intent_id 必填（当前正在执行的意图 id）；在会话上下文中 intent_id 可不填。",
 		obj(map[string]any{
@@ -645,6 +954,17 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 					anchors = append(anchors, p)
 				}
 			}
+			// 跨空间锚点必须拒绝：锚点里有别的空间的资产 = 这个发现根本不属于本空间。
+			// 实测事故：空间 6 的 worker 用 psql 直连数据库读到全库资产，把空间 3 的腾讯目标
+			// 当成自己的目标测了，漏洞记进了错误的空间。这里做最后一道拦截。
+			if t.as != nil && len(anchors) > 0 {
+				if foreign, ferr := t.as.ForeignIDs(anchors); ferr == nil && len(foreign) > 0 {
+					return actool.Errorf(fmt.Sprintf(
+						"拒绝记录：资产 %v 不属于当前空间。report_finding 只能锚定本空间的资产；"+
+							"若目标来自别的空间，说明你越界读取了跨空间数据（例如用 psql 直连数据库），"+
+							"请改用 list_assets 等工具并只在本空间范围内工作。", foreign)), nil
+				}
+			}
 			var id int64
 			if t.ts != nil {
 				var err error
@@ -658,6 +978,10 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				_, _ = t.ts.AddStandaloneFinding(t.taskID, id, a.VulnClass, a.Severity, a.Summary, a.Evidence, t.worker, anchors)
 				if len(repro) > 2 { // 就地记录的结构化复现过程(agent 测完即填,请求逐字真实)
 					_ = t.ts.SetFindingReproduction(id, repro)
+				}
+				// R4 验证铁律：证据等级写入 standalone findings；报告默认只收 machine_verified。
+				if t.ts.DB() != nil {
+					_ = t.ts.DB().SetFindingEvidenceLevel(id, classifyEvidence(a.Evidence, repro))
 				}
 			} else {
 				// conversation context: no exploration store available, cannot record finding
@@ -681,6 +1005,11 @@ type factItem struct {
 	Confidence string            `json:"confidence"` // observed（直接看到）| inferred（据现象推断）
 	IntentID   json.RawMessage   `json:"intent_id"`
 	AssetIDs   []json.RawMessage `json:"asset_ids"`
+	// R2 利用原语：发现可直接用于"认 A 打 B"的原料时打标（凭据/token/可写路径/SSRF 入口…）。
+	// 落进 fact payload 的 primitive 字段，供 list_primitives 检索、overview 计数。
+	PrimitiveType  string `json:"primitive_type"`
+	PrimitiveValue string `json:"primitive_value"`
+	PrimitiveHost  string `json:"primitive_host"`
 }
 
 // recordOneFact 写一条 fact 节点并连到意图（intent→yields→fact）。defaultIntent 为
@@ -698,6 +1027,17 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	}
 	if c := strings.TrimSpace(it.Confidence); c != "" {
 		payload["confidence"] = c
+	}
+	// R2：利用原语标记（可检索，用于认 A 打 B）。type 为空则忽略。
+	if pt := strings.TrimSpace(it.PrimitiveType); pt != "" {
+		prim := map[string]any{"type": pt}
+		if v := strings.TrimSpace(it.PrimitiveValue); v != "" {
+			prim["value"] = v
+		}
+		if h := strings.TrimSpace(it.PrimitiveHost); h != "" {
+			prim["host"] = h
+		}
+		payload["primitive"] = prim
 	}
 	// a fact is its OWN node kind (distinct from a vuln finding).
 	id, err := t.ts.AddNode(db.KindFact, payload, 5, "confirmed", t.worker, pidList(it.AssetIDs))
@@ -722,15 +1062,19 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		"⚠️只写你在工具输出里【真实看到】的结论，不要脑补。evidence 与 confidence 用来防止不准确的结论污染图谱：\n"+
 		"  · evidence=支撑本结论的【一行】关键证据（命令+最能证明的那一两行输出），**务必简洁**——细节已在 detail，这里不要再粘大段输出。\n"+
 		"  · confidence=observed（输出里直接看到）| inferred（据现象推断）。\n"+
+		"  · 若发现可复用的凭据/token/SSRF入口/可写路径等，填 primitive_type + primitive_host；只有真实观测到才标，planner 可据此做'认A打B'。\n"+
 		"  · **否定结论**（不可注入/端口关闭/未发现入口等）尤其要给 evidence 并如实标 confidence——它会让规划者放弃这个方向，错的否定代价很大；只探了一次或证据弱，就标 inferred、别当铁案。",
 		obj(map[string]any{
-			"facts":      map[string]any{"type": "array", "description": "【有多条不同结论时用】事实数组，元素字段同下方顶层字段（summary/detail/evidence/confidence/intent_id/asset_ids）；省略 intent_id 则用顶层 intent_id。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
-			"summary":    str("对本次探索结论的【总结性一句话】（是对 detail 的概括）"),
-			"intent_id":  idp("产生本事实的意图 id（你领到的意图；批量时作为各条默认）"),
-			"detail":     str("本事实的相关细节：把这次探索的多个观察事实都写进这里"),
-			"evidence":   str("【一行】关键证据：命令 + 最能证明结论的那一两行输出。务必简洁，不要粘大段输出（细节放 detail）。"),
-			"confidence": str("observed（输出里直接看到）| inferred（据现象推断）。否定结论务必如实标注。"),
-			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "相关资产 id（可选，0/1/多个）：该事实涉及哪些资产"},
+			"facts":           map[string]any{"type": "array", "description": "【有多条不同结论时用】事实数组，元素字段同下方顶层字段（summary/detail/evidence/confidence/intent_id/asset_ids）；省略 intent_id 则用顶层 intent_id。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
+			"summary":         str("对本次探索结论的【总结性一句话】（是对 detail 的概括）"),
+			"intent_id":       idp("产生本事实的意图 id（你领到的意图；批量时作为各条默认）"),
+			"detail":          str("本事实的相关细节：把这次探索的多个观察事实都写进这里"),
+			"evidence":        str("【一行】关键证据：命令 + 最能证明结论的那一两行输出。务必简洁，不要粘大段输出（细节放 detail）。"),
+			"confidence":      str("observed（输出里直接看到）| inferred（据现象推断）。否定结论务必如实标注。"),
+			"asset_ids":       map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "相关资产 id（可选，0/1/多个）：该事实涉及哪些资产"},
+			"primitive_type":  str("【可选】若本事实发现可复用于攻击别处的原料，标类型：credential（账号/密码）| token（API/session token）| writable_path（可写路径）| ssrf_endpoint（SSRF入口）| upload_bypass（上传绕过）| other。只有已观测到真实值时才填。"),
+			"primitive_value": str("原语的真实值（可选；凭据/Token 等要谨慎存储，若敏感可只记凭据类型/权限而不复制明文秘密）"),
+			"primitive_host":  str("该原语适用的主机/域名（可选；用于后续认 A 打 B 时匹配目标域）"),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -1120,9 +1464,15 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.killWorkTool(), t.steerWorkTool(),
 		// report_finding：规划态势研判时若自身已确证漏洞，可直接登记（与 worker 同工具）。
 		t.addFinding(),
+		// 资产读工具：规划"按 P0→P1 顺序测试"必须能查优先级与覆盖状态。
+		// 之前 PlannerTools 里根本没有 list_assets——这是任务 5 卡死的工具层根因：
+		// 提示词让规划器查未测 P0，它却连这个工具都没有。
+		t.listAssets(), t.pruneAssets(), t.coverageProgress(),
 		// list_companies：查看企业列表 + scope + 资产数（拿 company_id / 理解归属范围）。
 		t.listCompanies(),
 		// 知识库：规划时检索评分规则/目标/通用方法论以校准探索意图。
 		t.searchKnowledge(), t.listKnowledgeCategories(),
+		// R1/R2：规划者要能查失败账本（避免重复派）与利用原语（认 A 打 B）。
+		t.listAttempts(), t.listPrimitives(),
 	}
 }

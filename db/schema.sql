@@ -236,6 +236,34 @@ ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS pool_exclude BOOLEAN NOT NULL 
 -- 自定义会话头：非空时每次 LLM 请求带上该 HTTP 头(头值=当前会话 session id)，供按 session
 -- 做提示缓存/粘性路由的网关(如 opencode zen)。空=不发送。
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS session_header_key TEXT NOT NULL DEFAULT '';
+-- 沿用 ARTEX 的生成参数：thinking_type 独立控制思考开关(""=不发送/"disabled"/"enabled")，
+-- streaming 选 SSE 还是非流式(stream:false 单包)，max_tokens 单次输出上限(0=不发送)，
+-- max_tokens_field 仅 openai 格式用(""=max_tokens/"max_completion_tokens"=o 系列必需)。
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS thinking_type    TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS streaming        BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS max_tokens       INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS max_tokens_field TEXT NOT NULL DEFAULT '';
+-- 自定义请求头(JSONB 对象，头名→头值)：每次 LLM 请求都带上，用于需要额外鉴权/租户标识/
+-- 反代标记的网关。在协议内建头之后应用，同名覆盖内建值；动态会话头(session_header_key)
+-- 在 transport 层更晚写入，冲突时会话头优先。默认 '{}'，永不为 NULL。
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS custom_headers JSONB NOT NULL DEFAULT '{}'::jsonb;
+-- format 约束放宽到 openai-responses(POST /v1/responses)，兼容 o 系列/gpt-5 网关。
+-- 幂等且安静：已是宽松约束就不再 DROP/ADD（避免每次启动都拿一次 ACCESS EXCLUSIVE 锁）。
+DO $$
+DECLARE cname text; cdef text;
+BEGIN
+    SELECT conname, pg_get_constraintdef(oid) INTO cname, cdef FROM pg_constraint
+     WHERE conrelid = 'llm_profiles'::regclass AND pg_get_constraintdef(oid) LIKE '%format%'
+     LIMIT 1;
+    IF cname IS NOT NULL AND cdef NOT LIKE '%openai-responses%' THEN
+        EXECUTE format('ALTER TABLE llm_profiles DROP CONSTRAINT %I', cname);
+        cname := NULL;
+    END IF;
+    IF cname IS NULL AND NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'llm_profiles_format_chk') THEN
+        ALTER TABLE llm_profiles ADD CONSTRAINT llm_profiles_format_chk
+            CHECK (format IN ('openai','openai-responses','anthropic'));
+    END IF;
+END $$;
 -- 熔断器状态：进程内为准，落库仅为重启后恢复未过期的冷却窗口。
 CREATE TABLE IF NOT EXISTS llm_profile_health (
     profile_id BIGINT PRIMARY KEY REFERENCES llm_profiles(id) ON DELETE CASCADE,
@@ -316,9 +344,13 @@ CREATE TABLE IF NOT EXISTS agent_prompts (
     template_text TEXT NOT NULL,
     note          TEXT,
     updated_by    TEXT,
+    -- origin 区分「代码播种/重置」与「用户手改」：只有 seed 版本允许被升级重播覆盖，
+    -- 用户改过（user）的版本一律保留，否则一次升级就把自定义提示词吃掉。
+    origin        TEXT NOT NULL DEFAULT 'user' CHECK (origin IN ('seed','user')),
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (agent_id, version)
 );
+ALTER TABLE agent_prompts ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'user';
 -- 循环外键：agents.current_prompt_id → agent_prompts.id（需在两表创建后加）
 DO $$ BEGIN
     ALTER TABLE agents ADD CONSTRAINT fk_agents_curprompt

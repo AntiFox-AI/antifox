@@ -1,12 +1,16 @@
 package db
 
 import (
+	"database/sql"
 	"encoding/json"
+	"fmt"
+	"strconv"
 	"time"
 )
 
 // Task is a row in the task registry (1:1 with an exploration).
 type Task struct {
+	SpaceID       int64      `json:"space_id"`
 	ID            int64      `json:"id"`
 	Name          string     `json:"name"` // 简短任务名/目标；空=回退 #id·描述
 	Description   string     `json:"description"`
@@ -41,14 +45,15 @@ func (d *DB) CreateTask(name, description, goal, egress string, llmProfileID *in
 		return nil, err
 	}
 	defer tx.Rollback()
+	spaceID := d.SpaceID()
 	var expID int64
-	if err := tx.QueryRow(`INSERT INTO explorations(description, goal) VALUES ($1,$2) RETURNING id`, description, goal).Scan(&expID); err != nil {
+	if err := tx.QueryRow(`INSERT INTO explorations(description, goal, space_id) VALUES ($1,$2,$3) RETURNING id`, description, goal, spaceID).Scan(&expID); err != nil {
 		return nil, err
 	}
 	// origin fact: the exploration graph's root, a KindFact node (state='origin')
 	// holding the original task description. Goals/intents/findings descend from
-	// it, and the seeded target asset is anchored to it as lineage (the asset graph
-	// is global and shared, not isolated per task). Being a fact (not a special 'begin' kind) lets every
+	// it, and the seeded target asset is anchored to it as lineage (assets are
+	// shared by tasks within the same space). Being a fact (not a special 'begin' kind) lets every
 	// intent uniformly connect to a fact node, including the first ones.
 	originPayload, _ := json.Marshal(map[string]any{
 		"summary":     "任务起点：" + description + "；目标：" + goal,
@@ -63,20 +68,20 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	if timeoutSeconds < 0 {
 		timeoutSeconds = 0
 	}
-	t := &Task{Name: name, Description: description, Goal: goal, ExplorationID: expID, LLMProfileID: llmProfileID, TimeoutSeconds: timeoutSeconds, Egress: egress}
+	t := &Task{SpaceID: spaceID, Name: name, Description: description, Goal: goal, ExplorationID: expID, LLMProfileID: llmProfileID, TimeoutSeconds: timeoutSeconds, Egress: egress}
 	if err := tx.QueryRow(`
-INSERT INTO tasks(name, description, goal, exploration_id, llm_profile_id, timeout_seconds, egress) VALUES ($1,$2,$3,$4,$5,$6,$7)
-RETURNING id, status, paused, created_at`, name, description, goal, expID, llmProfileID, timeoutSeconds, egress).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
+INSERT INTO tasks(name, description, goal, exploration_id, llm_profile_id, timeout_seconds, egress, space_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+RETURNING id, status, paused, created_at`, name, description, goal, expID, llmProfileID, timeoutSeconds, egress, spaceID).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
 	}
 	return t, tx.Commit()
 }
 
-const taskCols = `id, description, goal, exploration_id, status, paused, llm_profile_id, COALESCE(parent_ref,''), created_at, completed_at, COALESCE(timeout_seconds,0), first_run_at, deadline_at, COALESCE(name,''), COALESCE(egress,'')`
+const taskCols = `id, space_id, description, goal, exploration_id, status, paused, llm_profile_id, COALESCE(parent_ref,''), created_at, completed_at, COALESCE(timeout_seconds,0), first_run_at, deadline_at, COALESCE(name,''), COALESCE(egress,'')`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
-	if err := sc.Scan(&t.ID, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.LLMProfileID, &t.ParentRef, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.FirstRunAt, &t.DeadlineAt, &t.Name, &t.Egress); err != nil {
+	if err := sc.Scan(&t.ID, &t.SpaceID, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.LLMProfileID, &t.ParentRef, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.FirstRunAt, &t.DeadlineAt, &t.Name, &t.Egress); err != nil {
 		return nil, err
 	}
 	return &t, nil
@@ -84,13 +89,31 @@ func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 
 // SetParentRef records a task's parent task id (编排 agent spawn_task 关联).
 func (d *DB) SetParentRef(id int64, parentRef string) error {
-	_, err := d.Exec(`UPDATE tasks SET parent_ref=NULLIF($2,'') WHERE id=$1`, id, parentRef)
-	return err
+	var parentID *int64
+	if parentRef != "" {
+		parsed, err := strconv.ParseInt(parentRef, 10, 64)
+		if err != nil || parsed <= 0 {
+			return fmt.Errorf("invalid parent task id %q", parentRef)
+		}
+		parentID = &parsed
+	}
+	var updated int64
+	return d.QueryRow(`UPDATE tasks SET parent_ref=NULLIF($2,'') WHERE id=$1 AND space_id=$3
+ AND ($4::bigint IS NULL OR EXISTS (SELECT 1 FROM tasks WHERE id=$4 AND space_id=$3 AND deleted_at IS NULL))
+ RETURNING id`, id, parentRef, d.SpaceID(), parentID).Scan(&updated)
 }
 
 // ListTasks returns alive tasks, newest first.
 func (d *DB) ListTasks() ([]*Task, error) {
-	rows, err := d.Query(`SELECT ` + taskCols + ` FROM tasks WHERE deleted_at IS NULL ORDER BY created_at DESC`)
+	return d.listTasks(` AND space_id=$1`, d.SpaceID())
+}
+
+// ListTasksAll returns alive tasks across all spaces for internal startup recovery.
+// Callers must scope subsequent operations to each task's SpaceID.
+func (d *DB) ListTasksAll() ([]*Task, error) { return d.listTasks("") }
+
+func (d *DB) listTasks(filter string, args ...any) ([]*Task, error) {
+	rows, err := d.Query(`SELECT `+taskCols+` FROM tasks WHERE deleted_at IS NULL`+filter+` ORDER BY created_at DESC`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -108,9 +131,9 @@ func (d *DB) ListTasks() ([]*Task, error) {
 
 // GetTask returns one alive task (nil if not found/deleted).
 func (d *DB) GetTask(id int64) (*Task, error) {
-	t, err := scanTask(d.QueryRow(`SELECT `+taskCols+` FROM tasks WHERE id=$1 AND deleted_at IS NULL`, id))
+	t, err := scanTask(d.QueryRow(`SELECT `+taskCols+` FROM tasks WHERE id=$1 AND deleted_at IS NULL AND space_id=$2`, id, d.SpaceID()))
 	if err != nil {
-		if err.Error() == "sql: no rows in result set" {
+		if err == sql.ErrNoRows {
 			return nil, nil
 		}
 		return nil, err
@@ -120,7 +143,7 @@ func (d *DB) GetTask(id int64) (*Task, error) {
 
 // SetPaused persists a task's paused flag.
 func (d *DB) SetPaused(id int64, paused bool) error {
-	_, err := d.Exec(`UPDATE tasks SET paused=$1 WHERE id=$2`, paused, id)
+	_, err := d.Exec(`UPDATE tasks SET paused=$1 WHERE id=$2 AND space_id=$3`, paused, id, d.SpaceID())
 	return err
 }
 
@@ -133,7 +156,7 @@ func (d *DB) SetStatus(id int64, status string) error {
 UPDATE tasks
    SET status = $1,
        completed_at = CASE WHEN $1 IN ('done','failed','timeout') THEN COALESCE(completed_at, now()) ELSE NULL END
- WHERE id = $2`, status, id)
+ WHERE id = $2 AND space_id = $3`, status, id, d.SpaceID())
 	return err
 }
 
@@ -146,7 +169,7 @@ func (d *DB) SetTerminalStatusGuarded(id int64, status string) (won bool, err er
 UPDATE tasks
    SET status = $1,
        completed_at = COALESCE(completed_at, now())
- WHERE id = $2 AND status NOT IN ('done','failed','timeout')`, status, id)
+ WHERE id = $2 AND space_id = $3 AND status NOT IN ('done','failed','timeout')`, status, id, d.SpaceID())
 	if err != nil {
 		return false, err
 	}
@@ -167,8 +190,8 @@ UPDATE tasks
            WHEN first_run_at IS NOT NULL THEN deadline_at            -- 已盖过章：不动
            WHEN $2 > 0 THEN now() + make_interval(secs => $2)
            ELSE NULL END
- WHERE id = $1
- RETURNING deadline_at`, id, timeoutSeconds).Scan(&deadline)
+ WHERE id = $1 AND space_id = $3
+ RETURNING deadline_at`, id, timeoutSeconds, d.SpaceID()).Scan(&deadline)
 	return deadline, err
 }
 
@@ -179,7 +202,7 @@ UPDATE tasks
 func (d *DB) ReactivateTask(id int64) error {
 	_, err := d.Exec(`UPDATE tasks
 	   SET status='running', completed_at=NULL, first_run_at=NULL, deadline_at=NULL
-	 WHERE id=$1`, id)
+	 WHERE id=$1 AND space_id=$2`, id, d.SpaceID())
 	return err
 }
 
@@ -192,7 +215,7 @@ func (d *DB) UpdateTask(id int64, name, description, goal, egress string, timeou
 	}
 	_, err := d.Exec(`UPDATE tasks
 	   SET name=$2, description=$3, goal=$4, timeout_seconds=$5, llm_profile_id=$6, egress=$7
-	 WHERE id=$1`, id, name, description, goal, timeoutSeconds, llmProfileID, egress)
+	 WHERE id=$1 AND space_id=$8`, id, name, description, goal, timeoutSeconds, llmProfileID, egress, d.SpaceID())
 	return err
 }
 
@@ -207,16 +230,16 @@ func (d *DB) DeleteTask(id int64) error {
 	}
 	defer tx.Rollback()
 	var expID int64
-	if err := tx.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, id).Scan(&expID); err != nil {
-		if err.Error() == "sql: no rows in result set" {
+	if err := tx.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1 AND space_id=$2`, id, d.SpaceID()).Scan(&expID); err != nil {
+		if err == sql.ErrNoRows {
 			return nil // already gone
 		}
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM tasks WHERE id=$1`, id); err != nil {
+	if _, err := tx.Exec(`DELETE FROM tasks WHERE id=$1 AND space_id=$2`, id, d.SpaceID()); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM explorations WHERE id=$1`, expID); err != nil {
+	if _, err := tx.Exec(`DELETE FROM explorations WHERE id=$1 AND space_id=$2`, expID, d.SpaceID()); err != nil {
 		return err
 	}
 	return tx.Commit()

@@ -407,9 +407,11 @@ export default function MCPPage() {
           <div className="flex flex-col divide-y">
             {tools.map((t) => (
               <div key={t.name} className="py-2.5">
-                <code className="font-mono text-sm">{t.name}</code>
+                <code className="break-all font-mono text-sm" title={t.name}>
+                  {t.name}
+                </code>
                 {t.description && (
-                  <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">
+                  <p className="mt-0.5 whitespace-pre-wrap break-words text-muted-foreground text-xs leading-relaxed">
                     {t.description}
                   </p>
                 )}
@@ -452,9 +454,11 @@ export default function MCPPage() {
             className="hover:border-primary/60 cursor-pointer gap-3 transition hover:shadow-sm"
           >
             <CardHeader>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <ServerIcon className="text-muted-foreground size-4 shrink-0" />
-                <CardTitle className="truncate text-base">{s.name}</CardTitle>
+                <CardTitle className="min-w-0 break-all text-base" title={s.name}>
+                  {s.name}
+                </CardTitle>
                 <Badge variant="outline" className="uppercase">
                   {s.transport}
                 </Badge>
@@ -493,12 +497,36 @@ export default function MCPPage() {
               </div>
             </CardHeader>
             <CardContent className="grid gap-3">
+              {/* 接入点：原来只有名字和工具数，看不出它到底连的什么（命令/URL 全被截掉了） */}
+              <code
+                className="block max-h-24 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 px-2 py-1.5 font-mono text-[11px] leading-relaxed"
+                title={s.transport === "stdio" ? [s.command, ...(s.args ?? [])].filter(Boolean).join(" ") : (s.url ?? "")}
+              >
+                {s.transport === "stdio"
+                  ? [s.command, ...(s.args ?? [])].filter(Boolean).join(" ") || "—"
+                  : s.url || "—"}
+              </code>
               {s.description && (
-                <p className="text-muted-foreground text-xs line-clamp-2">{s.description}</p>
+                <p className="whitespace-pre-wrap break-words text-muted-foreground text-xs leading-relaxed">
+                  {s.description}
+                </p>
               )}
-              <p className="text-muted-foreground text-sm">
-                {s.tools && s.tools.length > 0 ? tr("mcp.toolCount", { count: s.tools.length }) : tr("mcp.noTools")}
-              </p>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+                <span className="text-muted-foreground">
+                  {s.tools && s.tools.length > 0 ? tr("mcp.toolCount", { count: s.tools.length }) : tr("mcp.noTools")}
+                </span>
+                {s.tools && s.tools.length > 0 ? (
+                  <span className="min-w-0 break-all text-muted-foreground/70 text-xs" title={s.tools.join(", ")}>
+                    {s.tools.slice(0, 4).join(" · ")}
+                    {s.tools.length > 4 ? ` … +${s.tools.length - 4}` : ""}
+                  </span>
+                ) : null}
+              </div>
+              {s.status === "error" && s.status_error ? (
+                <p className="max-h-24 overflow-auto whitespace-pre-wrap break-words rounded bg-destructive/10 px-2 py-1.5 text-[11px] text-destructive">
+                  {s.status_error}
+                </p>
+              ) : null}
               <div className="grid gap-2" onClick={(e) => e.stopPropagation()}>
                 <span className="text-muted-foreground text-xs">{tr("mcp.visibility")}</span>
                 <div className="flex flex-wrap gap-x-4 gap-y-2">
@@ -593,7 +621,7 @@ export default function MCPPage() {
                 {[...stats.servers].sort((a, b) => b.calls - a.calls).map((st) => (
                   <div key={st.server_name} className="rounded-md border p-2.5">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="truncate font-medium text-sm">{st.server_name}</span>
+                      <span className="break-all font-medium text-sm">{st.server_name}</span>
                       <Badge variant="secondary" className="shrink-0 tabular-nums">
                         {tr("mcp.statsCallsN", { n: st.calls })}
                       </Badge>

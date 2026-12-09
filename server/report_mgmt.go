@@ -19,7 +19,7 @@ import (
 
 // GET /api/report-settings
 func (s *Server) getReportSettings(w http.ResponseWriter, r *http.Request) {
-	rs, err := s.m.pg.GetReportSettings()
+	rs, err := s.spaceDB(r).GetReportSettings()
 	if err != nil {
 		writeErr(w, 500, "读取失败")
 		return
@@ -49,11 +49,11 @@ func (s *Server) putReportSettings(w http.ResponseWriter, r *http.Request) {
 		CompanyName: strings.TrimSpace(body.CompanyName), CompanyNameEn: strings.TrimSpace(body.CompanyNameEn),
 		LogoPath: strings.TrimSpace(body.LogoPath), Personnel: pj, CVSSVersion: strings.TrimSpace(body.CVSSVersion),
 	}
-	if err := s.m.pg.SaveReportSettings(rs); err != nil {
+	if err := s.spaceDB(r).SaveReportSettings(rs); err != nil {
 		writeErr(w, 500, "保存失败: "+err.Error())
 		return
 	}
-	saved, _ := s.m.pg.GetReportSettings()
+	saved, _ := s.spaceDB(r).GetReportSettings()
 	writeJSON(w, 200, saved)
 }
 
@@ -107,16 +107,17 @@ func (s *Server) serveReportAsset(w http.ResponseWriter, r *http.Request) {
 // run so users see how templates work. Gated by a marker file so it seeds only
 // once ever — deleting the demo won't bring it back on restart.
 func (s *Server) seedDemoReportTemplate() {
+	pg := s.m.pg.ForSpace(1)
 	marker := filepath.Join(s.dataDir, ".report_demo_template_seeded")
 	if _, err := os.Stat(marker); err == nil {
 		return
 	}
-	if ts, err := s.m.pg.ListReportTemplates(); err == nil && len(ts) == 0 {
+	if ts, err := pg.ListReportTemplates(); err == nil && len(ts) == 0 {
 		pj, _ := json.Marshal([]map[string]string{
 			{"name": "张三", "role": "项目负责人 / 安全工程师", "contact": ""},
 			{"name": "李四", "role": "红队评估", "contact": ""},
 		})
-		_, _ = s.m.pg.AddReportTemplate(&db.ReportTemplate{
+		_, _ = pg.AddReportTemplate(&db.ReportTemplate{
 			Name:          "标准中文交付（示例）",
 			CompanyName:   "示例安全服务团队",
 			CompanyNameEn: "Example Security Team",
@@ -156,7 +157,7 @@ func (b *reportTemplateBody) toDB(id int64) *db.ReportTemplate {
 
 // GET /api/report-templates
 func (s *Server) listReportTemplates(w http.ResponseWriter, r *http.Request) {
-	ts, err := s.m.pg.ListReportTemplates()
+	ts, err := s.spaceDB(r).ListReportTemplates()
 	if err != nil {
 		writeErr(w, 500, "读取失败")
 		return
@@ -175,12 +176,12 @@ func (s *Server) createReportTemplate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "模版名称不能为空")
 		return
 	}
-	id, err := s.m.pg.AddReportTemplate(body.toDB(0))
+	id, err := s.spaceDB(r).AddReportTemplate(body.toDB(0))
 	if err != nil {
 		writeErr(w, 500, "保存失败: "+err.Error())
 		return
 	}
-	rt, _ := s.m.pg.GetReportTemplate(id)
+	rt, _ := s.spaceDB(r).GetReportTemplate(id)
 	writeJSON(w, 200, rt)
 }
 
@@ -196,18 +197,18 @@ func (s *Server) updateReportTemplate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "模版名称不能为空")
 		return
 	}
-	if err := s.m.pg.UpdateReportTemplate(body.toDB(id)); err != nil {
+	if err := s.spaceDB(r).UpdateReportTemplate(body.toDB(id)); err != nil {
 		writeErr(w, 500, "保存失败: "+err.Error())
 		return
 	}
-	rt, _ := s.m.pg.GetReportTemplate(id)
+	rt, _ := s.spaceDB(r).GetReportTemplate(id)
 	writeJSON(w, 200, rt)
 }
 
 // DELETE /api/report-templates/{id}
 func (s *Server) deleteReportTemplate(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err := s.m.pg.DeleteReportTemplate(id); err != nil {
+	if err := s.spaceDB(r).DeleteReportTemplate(id); err != nil {
 		writeErr(w, 500, "删除失败: "+err.Error())
 		return
 	}
@@ -216,7 +217,7 @@ func (s *Server) deleteReportTemplate(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/reports — list generated reports.
 func (s *Server) listReports(w http.ResponseWriter, r *http.Request) {
-	rs, err := s.m.pg.ListReports(200)
+	rs, err := s.spaceDB(r).ListReports(200)
 	if err != nil {
 		writeErr(w, 500, "读取失败")
 		return
@@ -227,7 +228,7 @@ func (s *Server) listReports(w http.ResponseWriter, r *http.Request) {
 // GET /api/reports/{id}/download — stream a recorded report .docx.
 func (s *Server) downloadReportByID(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	rec, err := s.m.pg.GetReport(id)
+	rec, err := s.spaceDB(r).GetReport(id)
 	if err != nil || rec == nil {
 		writeErr(w, 404, "报告不存在")
 		return
@@ -252,12 +253,12 @@ func (s *Server) downloadReportByID(w http.ResponseWriter, r *http.Request) {
 // DELETE /api/reports/{id} — remove a recorded report (DB row + .docx file).
 func (s *Server) deleteReportByID(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	rec, err := s.m.pg.GetReport(id)
+	rec, err := s.spaceDB(r).GetReport(id)
 	if err != nil || rec == nil {
 		writeErr(w, 404, "报告不存在")
 		return
 	}
-	if err := s.m.pg.DeleteReport(id); err != nil {
+	if err := s.spaceDB(r).DeleteReport(id); err != nil {
 		writeErr(w, 500, "删除失败: "+err.Error())
 		return
 	}

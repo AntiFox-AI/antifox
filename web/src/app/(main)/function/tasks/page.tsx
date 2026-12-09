@@ -62,6 +62,7 @@ import {
   taskFormToApi,
   type TaskFormValues,
 } from "@/components/task-form-fields";
+import { useSpace, getSpaceId } from "@/hooks/use-space";
 import { api } from "@/lib/api";
 import type { Task, TaskStatus, LLMProfile } from "@/lib/types";
 
@@ -93,7 +94,7 @@ function taskDuration(task: Task, nowSec: number): number {
   if (!start) return 0;
   const end =
     task.status === "running"
-      ? nowSec
+      ? Math.min(nowSec, task.last_activity_unix && task.last_activity_unix > 0 ? task.last_activity_unix : nowSec)
       : task.completed_unix && task.completed_unix > 0
         ? task.completed_unix
         : task.last_activity_unix ?? 0;
@@ -113,6 +114,7 @@ const STATUS_VALUES: TaskStatus[] = [
   "created",
   "running",
   "paused",
+  "stalled",
   "done",
   "failed",
   "timeout",
@@ -120,6 +122,8 @@ const STATUS_VALUES: TaskStatus[] = [
 
 export default function TasksPage() {
   const { t } = useTranslation();
+  const { spaceId } = useSpace();
+  React.useEffect(() => { if (spaceId && new URLSearchParams(window.location.search).get("create") === "1") setOpen(true); }, [spaceId]);
   const [tasks, setTasks] = React.useState<Task[]>([]);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   // form is shared by the create dialog and the edit dialog (only one open at a time).
@@ -163,7 +167,7 @@ export default function TasksPage() {
         setTasks(r.tasks.map((t) => (t.id === r.active ? { ...t, active: true } : t)));
       })
       .catch(() => {});
-  }, []);
+  }, [spaceId]);
 
   React.useEffect(() => {
     load();
@@ -183,6 +187,7 @@ export default function TasksPage() {
   }, []);
 
   async function createTask() {
+    if (!getSpaceId()) { toast.error("请先创建并进入研究空间"); return; }
     const v = taskFormToApi(form);
     if (!v.description || !v.goal) {
       toast.error(t("tasks.toast.fillDescGoal"));
@@ -257,6 +262,7 @@ export default function TasksPage() {
   return (
     <Card>
       <CardContent className="flex flex-col gap-4 px-0 pt-6">
+        {!spaceId && <div className="mx-4 rounded-md border p-4 text-sm lg:mx-6">请先创建并进入研究空间，再创建任务。<Link href="/spaces" className="ml-2 text-primary underline">前往空间管理</Link></div>}
         <div className="flex flex-wrap items-center gap-2 px-4 lg:px-6">
           <div className="relative w-full sm:max-w-xs">
             <SearchIcon className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2" />
@@ -301,7 +307,7 @@ export default function TasksPage() {
             }}
           >
             <DialogTrigger asChild>
-              <Button size="sm" className="ml-auto">
+              <Button size="sm" className="ml-auto" disabled={!spaceId}>
                 <PlusIcon /> {t("tasks.newTask")}
               </Button>
             </DialogTrigger>
@@ -346,7 +352,8 @@ export default function TasksPage() {
                 <TableHead>{t("common.status")}</TableHead>
                 <TableHead className="text-center">{t("tasks.goalProgress")}</TableHead>
                 <TableHead className="text-right">{t("common.createdAt")}</TableHead>
-                <TableHead className="text-right">{t("tasks.duration")}</TableHead>
+                <TableHead>{t("tasks.duration")}</TableHead>
+                <TableHead className="text-right">最近活动</TableHead>
                 <TableHead className="text-right">Token</TableHead>
                 <TableHead className="sticky right-0 z-10 bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))]">{t("common.actions")}</TableHead>
               </TableRow>
@@ -388,6 +395,16 @@ export default function TasksPage() {
                           {fmtDuration(secs)}
                         </span>
                       );
+                    })()}
+                  </TableCell>
+                  <TableCell className="text-right text-xs whitespace-nowrap tabular-nums" title={fmtDateTime(task.last_activity_unix)}>
+                    {(() => {
+                      const ago = task.last_activity_unix ? Math.max(0, nowSec - task.last_activity_unix) : 0;
+                      if (!task.last_activity_unix) return <span className="text-muted-foreground">从未</span>;
+                      if (ago < 60) return <span>{ago} 秒前</span>;
+                      if (ago < 3600) return <span>{Math.floor(ago / 60)} 分钟前</span>;
+                      if (ago < 86400) return <span>{Math.floor(ago / 3600)} 小时前</span>;
+                      return <span>{Math.floor(ago / 86400)} 天前</span>;
                     })()}
                   </TableCell>
                   <TableCell

@@ -267,7 +267,7 @@ export default function FindingsPage() {
                   <TableHead className="w-28">{t("findings.colSeverity")}</TableHead>
                   <TableHead>{t("findings.colName")}</TableHead>
                   <TableHead className="w-40">{t("findings.colTarget")}</TableHead>
-                  <TableHead className="w-24">{t("findings.statusLabel")}</TableHead>
+                  <TableHead className="w-32">{t("findings.statusLabel")}</TableHead>
                   <TableHead className="w-32 max-w-[8rem]">{t("findings.colTask")}</TableHead>
                   <TableHead className="w-24">{t("findings.colTime")}</TableHead>
                 </TableRow>
@@ -342,7 +342,12 @@ export default function FindingsPage() {
                           )}
                         </TableCell>
                         <TableCell className="py-3">
-                          {f.status ? (
+                          {/* AI 验证状态优先：工具扫出来的漏洞默认「AI 未验证」，
+                              点过验证后才变成「AI 确认漏洞」或「不是漏洞」。
+                              没有这个标记时，"扫到 4 条"会被误读成"确认 4 个漏洞"。 */}
+                          {f.verify_state ? (
+                            <StatusBadge domain="verifyState" value={f.verify_state} dot />
+                          ) : f.status ? (
                             <StatusBadge domain="findingStatus" value={f.status} dot />
                           ) : (
                             <span className="text-muted-foreground text-xs">—</span>

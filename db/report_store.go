@@ -62,6 +62,7 @@ func (d *DB) SetReportLogo(path string) error {
 }
 
 type Report struct {
+	SpaceID   int64     `json:"space_id"`
 	ID        int64     `json:"id"`
 	TaskID    *int64    `json:"task_id,omitempty"`
 	TaskDesc  string    `json:"task_desc"`
@@ -79,8 +80,10 @@ func (d *DB) AddReport(taskID int64, taskDesc, filename, path string, size int64
 		tid = &taskID
 	}
 	var id int64
-	err := d.QueryRow(`INSERT INTO reports (task_id, task_desc, filename, path, size, company)
-		VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`, tid, taskDesc, filename, path, size, company).Scan(&id)
+	err := d.QueryRow(`INSERT INTO reports (task_id, task_desc, filename, path, size, company, space_id)
+        SELECT $1,$2,$3,$4,$5::bigint,$6,$7
+        WHERE $1::bigint IS NULL OR EXISTS (SELECT 1 FROM tasks WHERE id=$1 AND space_id=$7)
+        RETURNING id`, tid, taskDesc, filename, path, size, company, d.SpaceID()).Scan(&id)
 	return id, err
 }
 
@@ -89,8 +92,8 @@ func (d *DB) ListReports(limit int) ([]*Report, error) {
 	if limit <= 0 {
 		limit = 200
 	}
-	rows, err := d.Query(`SELECT id, task_id, task_desc, filename, path, size, company, created_at
-		FROM reports ORDER BY created_at DESC LIMIT $1`, limit)
+	rows, err := d.Query(`SELECT id, space_id, task_id, task_desc, filename, path, size, company, created_at
+		FROM reports WHERE space_id=$2 ORDER BY created_at DESC LIMIT $1`, limit, d.SpaceID())
 	if err != nil {
 		return nil, err
 	}
@@ -98,7 +101,7 @@ func (d *DB) ListReports(limit int) ([]*Report, error) {
 	out := []*Report{}
 	for rows.Next() {
 		r := &Report{}
-		if err := rows.Scan(&r.ID, &r.TaskID, &r.TaskDesc, &r.Filename, &r.Path, &r.Size, &r.Company, &r.CreatedAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.SpaceID, &r.TaskID, &r.TaskDesc, &r.Filename, &r.Path, &r.Size, &r.Company, &r.CreatedAt); err != nil {
 			return out, err
 		}
 		out = append(out, r)
@@ -109,8 +112,8 @@ func (d *DB) ListReports(limit int) ([]*Report, error) {
 // GetReport returns one report record by id (for download).
 func (d *DB) GetReport(id int64) (*Report, error) {
 	r := &Report{}
-	err := d.QueryRow(`SELECT id, task_id, task_desc, filename, path, size, company, created_at FROM reports WHERE id=$1`, id).
-		Scan(&r.ID, &r.TaskID, &r.TaskDesc, &r.Filename, &r.Path, &r.Size, &r.Company, &r.CreatedAt)
+	err := d.QueryRow(`SELECT id, space_id, task_id, task_desc, filename, path, size, company, created_at FROM reports WHERE id=$1 AND space_id=$2`, id, d.SpaceID()).
+		Scan(&r.ID, &r.SpaceID, &r.TaskID, &r.TaskDesc, &r.Filename, &r.Path, &r.Size, &r.Company, &r.CreatedAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -120,7 +123,7 @@ func (d *DB) GetReport(id int64) (*Report, error) {
 // DeleteReport removes a report record by id. The .docx file on disk is deleted
 // by the caller (it holds the dataDir to resolve the portable path).
 func (d *DB) DeleteReport(id int64) error {
-	_, err := d.Exec(`DELETE FROM reports WHERE id=$1`, id)
+	_, err := d.Exec(`DELETE FROM reports WHERE id=$1 AND space_id=$2`, id, d.SpaceID())
 	return err
 }
 

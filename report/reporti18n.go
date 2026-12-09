@@ -93,12 +93,18 @@ func moduleDash() string { return "—" }
 // ---- composite formatters (parens differ by locale) ----
 
 // sectionSystemHeader renders a 3.x system section title, e.g.
-// "3.1 example.com（example.com）" / "3.1 example.com (example.com)".
+// "3.1 example.com（https://example.com）" / "3.1 example.com (https://example.com)".
+// 当 addr 为空或与 name 完全一致时（例如默认分组 "目标系统"），不重复输出括号里的相同文本。
 func sectionSystemHeader(locale string, idx int, name, addr string) string {
-	if normLocale(locale) == "en-US" {
-		return fmt.Sprintf("3.%d %s (%s)", idx, name, addr)
+	n := strings.TrimSpace(name)
+	a := strings.TrimSpace(addr)
+	if a == "" || a == n {
+		return fmt.Sprintf("3.%d %s", idx, n)
 	}
-	return fmt.Sprintf("3.%d %s（%s）", idx, name, addr)
+	if normLocale(locale) == "en-US" {
+		return fmt.Sprintf("3.%d %s (%s)", idx, n, a)
+	}
+	return fmt.Sprintf("3.%d %s（%s）", idx, n, a)
 }
 
 // vulnObject renders a remediation-item object "Title（host）" / "Title (host)".

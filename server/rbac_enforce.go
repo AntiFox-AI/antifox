@@ -60,6 +60,8 @@ func crudPerm(method, module string) string {
 func permissionForRequest(method, fullPath string) string {
 	p := strings.TrimPrefix(fullPath, "/api")
 	switch {
+	case strings.HasPrefix(p, "/spaces"):
+		return crudPerm(method, "task")
 	case p == "/rbac/me":
 		return "auth:self"
 	case strings.HasPrefix(p, "/rbac"):
@@ -71,6 +73,12 @@ func permissionForRequest(method, fullPath string) string {
 		return "log:read"
 	case strings.HasPrefix(p, "/logs"):
 		return "log:read"
+	case p == "/overview/tasks/control":
+		// 全空间批量暂停/继续是跨空间写操作：只读账号不能一键停掉所有空间的探索。
+		return "task:write"
+	case strings.HasPrefix(p, "/overview"):
+		// 总览本身是只读聚合，保持原有的放行语义，不在此收紧。
+		return ""
 	case p == "/stats" || strings.HasPrefix(p, "/tokens"):
 		return "dashboard:read"
 	case strings.HasPrefix(p, "/tasks"), p == "/active", strings.HasPrefix(p, "/exploration"),
@@ -80,7 +88,21 @@ func permissionForRequest(method, fullPath string) string {
 		return crudPerm(method, "finding")
 	case strings.HasPrefix(p, "/traffic"):
 		return "traffic:read"
+	case p == "/assets/root-domains/preview" && method == http.MethodPost:
+		return "asset:read"
+	case p == "/assets/root-domains/remove" && method == http.MethodPost:
+		return "asset:delete"
 	case strings.HasPrefix(p, "/assets"), strings.HasPrefix(p, "/companies"), strings.HasPrefix(p, "/sync"):
+		return crudPerm(method, "asset")
+	case strings.HasPrefix(p, "/xscan"):
+		// XSS 基线扫描是资产运维动作：查看=asset:read，启动/停止=asset:write。
+		return crudPerm(method, "asset")
+	case strings.HasPrefix(p, "/asset-subscriptions"):
+		// 订阅本身属于资产运维；但“为资产建任务”会创建并启动渗透任务，
+		// 必须额外具备 task:write，不能仅凭 asset:write 绕过任务权限。
+		if strings.HasSuffix(p, "/tasks") && method == http.MethodPost {
+			return "task:write"
+		}
 		return crudPerm(method, "asset")
 	case strings.HasPrefix(p, "/llm"):
 		return crudPerm(method, "llm")

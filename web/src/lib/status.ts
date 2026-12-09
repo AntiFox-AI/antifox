@@ -50,13 +50,15 @@ interface StatusMeta {
 // 在 statusMeta() 访问时经 i18n.t() 取译文 → 消费端零改动，切换语言随组件重渲染即时更新。
 const tones = {
   intent: { open: "slate", running: "blue", done: "green", blocked: "red", exhausted: "violet" },
-  task: { created: "slate", running: "blue", paused: "amber", done: "green", failed: "red", timeout: "amber" },
+  task: { created: "slate", running: "blue", paused: "amber", stalled: "red", done: "green", failed: "red", timeout: "amber" },
   severity: { critical: "crimson", high: "red", medium: "amber", low: "slate" },
   engine: { exploring: "blue", paused: "amber", stalled: "red", idle: "neutral" },
   goal: { open: "blue", met: "green", abandoned: "slate" },
   audit: { allow: "green", block: "red" },
   node: { observed: "slate", confirmed: "green", tombstoned: "neutral" },
   findingStatus: { open: "amber", confirmed: "red", fixed: "green", false_positive: "slate", ignored: "neutral" },
+  // 漏洞的 AI 验证状态：未验证=中性，确认=红（真洞），不是漏洞=灰（已排除）。
+  verifyState: { ai_unverified: "amber", ai_confirmed: "red", ai_rejected: "slate" },
 } as const satisfies Record<string, Record<string, Tone>>;
 
 const maps = tones;

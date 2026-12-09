@@ -3,11 +3,12 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
-	actool "antifox/engine/tool"
 	"antifox/agent"
 	"antifox/db"
+	actool "antifox/engine/tool"
 )
 
 func names(tools []actool.CoreTool) map[string]actool.CoreTool {
@@ -61,8 +62,14 @@ func TestWireTools(t *testing.T) {
 	// non-catalog rows, so future user-defined custom tools survive too.
 	if bash, ok := worker["Bash"]; !ok {
 		t.Error("worker lost Bash (should pass through)")
-	} else if bash.Description() != actool.NewBash().Description() {
-		t.Error("Bash should pass through undecorated, but description changed")
+	} else {
+		// Bash 的 Description 允许被**追加**装饰：数据库里绑定给该 agent 的 kind=shell
+		// 工具（recon_* / xscan_bin 等）与交互式 shell 提示会拼在原始描述之后。
+		// 这里断言的是「原始描述仍在最前面」= 该工具确实透传、没被别的描述整体替换。
+		base := actool.NewBash().Description()
+		if !strings.HasPrefix(bash.Description(), base) {
+			t.Errorf("Bash 描述被整体替换（原始描述不在前缀）: %q", bash.Description())
+		}
 	}
 	// planner is not bound to record_fact → resolving a base that contains it drops it.
 	planner := names(agent.ToolResolve(ctx, "planner", base))

@@ -16,13 +16,13 @@ import (
 
 // POST /api/tasks/{id}/extract-findings — back-fill findings from the transcript.
 func (s *Server) extractFindings(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.PathValue("id"))
+	t := s.resolveTask(r, r.PathValue("id"))
 	if t == nil {
 		writeErr(w, 404, "no active task")
 		return
 	}
 	expID := t.Store.ID()
-	transcript := s.m.pg.ExplorationSynthesis(expID, 48000)
+	transcript := s.spaceDB(r).ExplorationSynthesis(expID, 48000)
 	if strings.TrimSpace(transcript) == "" {
 		writeErr(w, 400, "该任务暂无可分析的会话记录")
 		return
@@ -71,14 +71,14 @@ func (s *Server) extractFindings(w http.ResponseWriter, r *http.Request) {
 		existingKeys = append(existingKeys, normalizeVuln(p.VulnClass+p.Summary))
 	}
 
-	extracted, err := report.ExtractFindings(s.ctx, s.m.pg, transcript, labels)
+	extracted, err := report.ExtractFindings(s.ctx, s.spaceDB(r), transcript, labels)
 	if err != nil {
 		writeErr(w, 502, "AI 提取失败："+err.Error())
 		return
 	}
 
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	begin := s.m.pg.ExplorationBeginNode(expID)
+	begin := s.spaceDB(r).ExplorationBeginNode(expID)
 	created := 0
 	for _, e := range extracted {
 		if strings.TrimSpace(e.Summary) == "" && strings.TrimSpace(e.VulnClass) == "" {

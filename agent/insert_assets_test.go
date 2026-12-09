@@ -22,6 +22,24 @@ func testDB(t *testing.T) *db.DB {
 	return d
 }
 
+// testSpaceStores creates an isolated temporary space for insert_assets tests
+// so tests never fail when space 1 does not exist and never pollute live spaces.
+func testSpaceStores(t *testing.T, d *db.DB) (*db.AssetStore, *db.CompanyStore) {
+	t.Helper()
+	sp, err := d.CreateSpace("t-insert-assets-"+t.Name(), "", "")
+	if err != nil {
+		t.Fatalf("CreateSpace: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM company_scope WHERE space_id=$1`, sp.ID)
+		_, _ = d.Exec(`DELETE FROM assets WHERE space_id=$1`, sp.ID)
+		_, _ = d.Exec(`DELETE FROM companies WHERE space_id=$1`, sp.ID)
+		_, _ = d.Exec(`DELETE FROM spaces WHERE id=$1`, sp.ID)
+	})
+	sd := d.ForSpace(sp.ID)
+	return sd.AssetsForSpace(sp.ID), sd.Companies()
+}
+
 // callInsertAssets calls the insert_assets tool with the given payload.
 func callInsertAssets(t *testing.T, ts *ToolSet, payload any) map[string]any {
 	t.Helper()
@@ -45,11 +63,11 @@ func callInsertAssets(t *testing.T, ts *ToolSet, payload any) map[string]any {
 // =====================================================================
 func TestInsertAssetsSubdomainSideEffects(t *testing.T) {
 	d := testDB(t)
-	defer d.Close()
+	t.Cleanup(func() { _ = d.Close() })
 
+	as, cs := testSpaceStores(t, d)
 	ts := NewToolSet(nil, "")
-	ts.SetAssetStore(d.Assets(), d.Companies())
-	defer d.Exec(`DELETE FROM assets WHERE domain IN ('ia-sub.sideeffect-test.com','sideeffect-test.com') OR ip='7.8.9.10'`)
+	ts.SetAssetStore(as, cs)
 
 	out := callInsertAssets(t, ts, map[string]any{
 		"assets": []any{
@@ -114,11 +132,11 @@ func TestInsertAssetsSubdomainSideEffects(t *testing.T) {
 // =====================================================================
 func TestInsertAssetsMultiIPSubdomain(t *testing.T) {
 	d := testDB(t)
-	defer d.Close()
+	t.Cleanup(func() { _ = d.Close() })
 
+	as, cs := testSpaceStores(t, d)
 	ts := NewToolSet(nil, "")
-	ts.SetAssetStore(d.Assets(), d.Companies())
-	defer d.Exec(`DELETE FROM assets WHERE domain IN ('multi.multiip-test.io','multiip-test.io') OR ip IN ('1.1.1.1','2.2.2.2')`)
+	ts.SetAssetStore(as, cs)
 
 	out := callInsertAssets(t, ts, map[string]any{
 		"assets": []any{
@@ -162,11 +180,11 @@ func TestInsertAssetsMultiIPSubdomain(t *testing.T) {
 // =====================================================================
 func TestInsertAssetsHTTPServiceTechnologies(t *testing.T) {
 	d := testDB(t)
-	defer d.Close()
+	t.Cleanup(func() { _ = d.Close() })
 
+	as, cs := testSpaceStores(t, d)
 	ts := NewToolSet(nil, "")
-	ts.SetAssetStore(d.Assets(), d.Companies())
-	defer d.Exec(`DELETE FROM assets WHERE url='https://tech-test.example.com' OR domain IN ('tech-test.example.com','example.com') OR ip='3.4.5.6'`)
+	ts.SetAssetStore(as, cs)
 
 	out := callInsertAssets(t, ts, map[string]any{
 		"assets": []any{
@@ -194,7 +212,7 @@ func TestInsertAssetsHTTPServiceTechnologies(t *testing.T) {
 	}
 
 	// QueryByType should return technologies correctly (verifies array_to_json scan)
-	assets, err := d.Assets().QueryByType("service", 50, 0)
+	assets, err := as.QueryByType("service", 50, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,14 +263,11 @@ func TestInsertAssetsHTTPServiceTechnologies(t *testing.T) {
 // =====================================================================
 func TestInsertAssetsOtherService(t *testing.T) {
 	d := testDB(t)
-	defer d.Close()
+	t.Cleanup(func() { _ = d.Close() })
 
+	as, cs := testSpaceStores(t, d)
 	ts := NewToolSet(nil, "")
-	ts.SetAssetStore(d.Assets(), d.Companies())
-	defer d.Exec(`DELETE FROM assets WHERE
-		(type='service' AND ip='10.20.30.40') OR
-		(type='ip' AND ip='10.20.30.40') OR
-		domain IN ('db.othersvc-test.com','othersvc-test.com')`)
+	ts.SetAssetStore(as, cs)
 
 	out := callInsertAssets(t, ts, map[string]any{
 		"assets": []any{
@@ -306,15 +321,11 @@ func TestInsertAssetsOtherService(t *testing.T) {
 // =====================================================================
 func TestInsertAssetsMixedBatch(t *testing.T) {
 	d := testDB(t)
-	defer d.Close()
+	t.Cleanup(func() { _ = d.Close() })
 
+	as, cs := testSpaceStores(t, d)
 	ts := NewToolSet(nil, "")
-	ts.SetAssetStore(d.Assets(), d.Companies())
-	defer d.Exec(`DELETE FROM assets WHERE
-		domain IN ('batch-sub.batch-test.org','batch-test.org') OR
-		ip='55.66.77.88' OR
-		url='https://batch-test.org/api' OR
-		(type='endpoint' AND url='https://batch-test.org/api/users')`)
+	ts.SetAssetStore(as, cs)
 
 	out := callInsertAssets(t, ts, map[string]any{
 		"assets": []any{
@@ -364,11 +375,11 @@ func TestInsertAssetsMixedBatch(t *testing.T) {
 // =====================================================================
 func TestInsertAssetsDedup(t *testing.T) {
 	d := testDB(t)
-	defer d.Close()
+	t.Cleanup(func() { _ = d.Close() })
 
+	as, cs := testSpaceStores(t, d)
 	ts := NewToolSet(nil, "")
-	ts.SetAssetStore(d.Assets(), d.Companies())
-	defer d.Exec(`DELETE FROM assets WHERE domain='dedup-ia.deduptest.net' OR domain='deduptest.net'`)
+	ts.SetAssetStore(as, cs)
 
 	payload := map[string]any{
 		"assets": []any{

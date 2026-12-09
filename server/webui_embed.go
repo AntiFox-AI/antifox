@@ -28,8 +28,13 @@ func (s *Server) webuiHandler() http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
-		if p == "" {
-			p = "index.html"
+		// 根路径直接跳到应用首页。
+		// 静态导出没有根路由，out/index.html 是 Next 的错误壳——用户打开裸地址会看到
+		// 一个错误页，以为服务坏了。跳到 /overview 后：已登录进入总览，未登录由
+		// (main) 布局弹到 /login，库未初始化再由 /login 弹到 /setup，链路自然衔接。
+		if p == "" || p == "index.html" {
+			http.Redirect(w, r, "/overview", http.StatusFound)
+			return
 		}
 		// 1) exact file (assets: _next/*, favicon.ico, ...)
 		// 2) route dir → <p>/index.html (trailingSlash export)

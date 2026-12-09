@@ -17,10 +17,16 @@ import (
 	"antifox/knowledge"
 )
 
-func (s *Server) kb() *knowledge.Service { return knowledge.NewService(s.m.pg) }
+func (s *Server) kb(pg ...*db.DB) *knowledge.Service {
+	scoped := s.m.pg.ForSpace(1)
+	if len(pg) > 0 {
+		scoped = pg[0]
+	}
+	return knowledge.NewService(scoped)
+}
 
-func (s *Server) indexKnowledgeAsync(id int64) {
-	if err := s.kb().IndexDoc(s.ctx, id); err != nil {
+func (s *Server) indexKnowledgeAsync(pg *db.DB, id int64) {
+	if err := s.kb(pg).IndexDoc(s.ctx, id); err != nil {
 		log.Printf("[knowledge] 索引文档 #%d 失败: %v", id, err)
 	}
 }
@@ -29,7 +35,7 @@ func (s *Server) indexKnowledgeAsync(id int64) {
 func (s *Server) listKnowledge(w http.ResponseWriter, r *http.Request) {
 	scope := r.URL.Query().Get("scope")
 	taskID, _ := strconv.ParseInt(r.URL.Query().Get("task"), 10, 64)
-	docs, err := s.m.pg.ListKnowledgeDocs(scope, taskID)
+	docs, err := s.spaceDB(r).ListKnowledgeDocs(scope, taskID)
 	if err != nil {
 		writeErr(w, 500, "读取失败: "+err.Error())
 		return
@@ -40,7 +46,7 @@ func (s *Server) listKnowledge(w http.ResponseWriter, r *http.Request) {
 // GET /api/knowledge/{id}
 func (s *Server) getKnowledge(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	doc, err := s.m.pg.GetKnowledgeDoc(id)
+	doc, err := s.spaceDB(r).GetKnowledgeDoc(id)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -75,13 +81,13 @@ func (s *Server) createKnowledge(w http.ResponseWriter, r *http.Request) {
 	if b.Scope == "task" && b.TaskID > 0 {
 		doc.TaskID = &b.TaskID
 	}
-	id, err := s.m.pg.AddKnowledgeDoc(doc)
+	id, err := s.spaceDB(r).AddKnowledgeDoc(doc)
 	if err != nil {
 		writeErr(w, 500, "保存失败: "+err.Error())
 		return
 	}
-	go s.indexKnowledgeAsync(id)
-	out, _ := s.m.pg.GetKnowledgeDoc(id)
+	go s.indexKnowledgeAsync(s.spaceDB(r), id)
+	out, _ := s.spaceDB(r).GetKnowledgeDoc(id)
 	writeJSON(w, 200, out)
 }
 
@@ -93,19 +99,19 @@ func (s *Server) updateKnowledge(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
-	if err := s.m.pg.UpdateKnowledgeDoc(id, b.Category, b.Title, b.Content); err != nil {
+	if err := s.spaceDB(r).UpdateKnowledgeDoc(id, b.Category, b.Title, b.Content); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	go s.indexKnowledgeAsync(id)
-	out, _ := s.m.pg.GetKnowledgeDoc(id)
+	go s.indexKnowledgeAsync(s.spaceDB(r), id)
+	out, _ := s.spaceDB(r).GetKnowledgeDoc(id)
 	writeJSON(w, 200, out)
 }
 
 // DELETE /api/knowledge/{id}
 func (s *Server) deleteKnowledge(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err := s.m.pg.DeleteKnowledgeDoc(id); err != nil {
+	if err := s.spaceDB(r).DeleteKnowledgeDoc(id); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -158,20 +164,20 @@ func (s *Server) uploadKnowledge(w http.ResponseWriter, r *http.Request) {
 	if scope == "task" && taskID > 0 {
 		doc.TaskID = &taskID
 	}
-	id, err := s.m.pg.AddKnowledgeDoc(doc)
+	id, err := s.spaceDB(r).AddKnowledgeDoc(doc)
 	if err != nil {
 		writeErr(w, 500, "保存失败: "+err.Error())
 		return
 	}
-	go s.indexKnowledgeAsync(id)
-	out, _ := s.m.pg.GetKnowledgeDoc(id)
+	go s.indexKnowledgeAsync(s.spaceDB(r), id)
+	out, _ := s.spaceDB(r).GetKnowledgeDoc(id)
 	writeJSON(w, 200, out)
 }
 
 // GET /api/knowledge/categories?task=
 func (s *Server) knowledgeCategories(w http.ResponseWriter, r *http.Request) {
 	taskID, _ := strconv.ParseInt(r.URL.Query().Get("task"), 10, 64)
-	cats, err := s.m.pg.ListKnowledgeCategories(taskID)
+	cats, err := s.spaceDB(r).ListKnowledgeCategories(taskID)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -190,7 +196,7 @@ func (s *Server) searchKnowledge(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
-	hits, mode, err := s.kb().SearchAndLog(s.ctx, b.Query, b.TaskID, b.TopK, "手动检索")
+	hits, mode, err := s.kb(s.spaceDB(r)).SearchAndLog(s.ctx, b.Query, b.TaskID, b.TopK, "手动检索")
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -200,7 +206,7 @@ func (s *Server) searchKnowledge(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/knowledge/logs
 func (s *Server) knowledgeLogs(w http.ResponseWriter, r *http.Request) {
-	logs, err := s.m.pg.ListKnowledgeRetrievalLogs(200)
+	logs, err := s.spaceDB(r).ListKnowledgeRetrievalLogs(200)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -210,20 +216,20 @@ func (s *Server) knowledgeLogs(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/knowledge/config
 func (s *Server) getKnowledgeConfig(w http.ResponseWriter, r *http.Request) {
-	cfg, err := s.m.pg.GetKnowledgeConfig()
+	cfg, err := s.spaceDB(r).GetKnowledgeConfig()
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	global, task, _ := s.m.pg.KnowledgeDocCount()
+	global, task, _ := s.spaceDB(r).KnowledgeDocCount()
 	writeJSON(w, 200, map[string]any{
 		"enabled":          cfg.Enabled,
 		"base_url":         cfg.BaseURL,
 		"model":            cfg.Model,
 		"dim":              cfg.Dim,
 		"has_key":          cfg.HasKey,
-		"vector_available": s.m.pg.KnowledgeVectorAvailable(),
-		"semantic_ready":   s.kb().SemanticReady(),
+		"vector_available": s.spaceDB(r).KnowledgeVectorAvailable(),
+		"semantic_ready":   s.kb(s.spaceDB(r)).SemanticReady(),
 		"docs_global":      global,
 		"docs_task":        task,
 	})
@@ -248,7 +254,7 @@ func (s *Server) saveKnowledgeConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
-	if err := s.m.pg.SaveKnowledgeConfig(b.Enabled, b.BaseURL, b.Model, b.APIKey, b.Dim); err != nil {
+	if err := s.spaceDB(r).SaveKnowledgeConfig(b.Enabled, b.BaseURL, b.Model, b.APIKey, b.Dim); err != nil {
 		if errors.Is(err, db.ErrKnowledgeKeyRequired) {
 			writeErr(w, 400, err.Error())
 			return
@@ -265,7 +271,7 @@ func (s *Server) testKnowledgeEmbedder(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "仅管理员可测试知识库嵌入配置")
 		return
 	}
-	dim, err := s.kb().TestEmbedder(s.ctx)
+	dim, err := s.kb(s.spaceDB(r)).TestEmbedder(s.ctx)
 	if err != nil {
 		writeErr(w, 400, "连通失败: "+err.Error())
 		return
@@ -275,7 +281,7 @@ func (s *Server) testKnowledgeEmbedder(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/knowledge/reindex — re-embed every doc (after an embedder/model change).
 func (s *Server) reindexKnowledge(w http.ResponseWriter, r *http.Request) {
-	n, err := s.kb().Reindex(s.ctx)
+	n, err := s.kb(s.spaceDB(r)).Reindex(s.ctx)
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return

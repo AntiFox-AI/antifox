@@ -269,11 +269,13 @@ type ssSyncReq struct {
 }
 
 func (s *Server) syncSSRun(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if s.pg(w, r) == nil {
 		return
 	}
-	as := s.assetStore()
-	cs := s.companyStore()
+	// Capture immutable scoped stores once; every page, derived IP and company
+	// attribution write below keeps the initiating request's space.
+	as := s.assetStore(r)
+	cs := s.companyStore(r)
 	if as == nil || cs == nil {
 		writeErr(w, 503, "database unavailable")
 		return

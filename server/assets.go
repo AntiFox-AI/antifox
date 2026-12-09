@@ -9,19 +9,33 @@ import (
 )
 
 // assetStore returns the asset store.
-func (s *Server) assetStore() *db.AssetStore {
+func (s *Server) assetStore(r ...*http.Request) *db.AssetStore {
 	if s.m.pg == nil {
 		return nil
 	}
-	return s.m.pg.Assets()
+	pg := s.m.pg
+	if len(r) > 0 && r[0] != nil {
+		pg = s.spaceDB(r[0])
+	}
+	if pg == nil {
+		return nil
+	}
+	return pg.AssetsForSpace(pg.SpaceID())
 }
 
 // companyStore returns the company store.
-func (s *Server) companyStore() *db.CompanyStore {
+func (s *Server) companyStore(r ...*http.Request) *db.CompanyStore {
 	if s.m.pg == nil {
 		return nil
 	}
-	return s.m.pg.Companies()
+	pg := s.m.pg
+	if len(r) > 0 && r[0] != nil {
+		pg = s.spaceDB(r[0])
+	}
+	if pg == nil {
+		return nil
+	}
+	return pg.CompaniesForSpace(pg.SpaceID())
 }
 
 // =====================================================================
@@ -29,7 +43,7 @@ func (s *Server) companyStore() *db.CompanyStore {
 // =====================================================================
 
 func (s *Server) listCompanies(w http.ResponseWriter, r *http.Request) {
-	cs := s.companyStore()
+	cs := s.companyStore(r)
 	if cs == nil {
 		writeErr(w, 503, "database unavailable")
 		return
@@ -41,7 +55,7 @@ func (s *Server) listCompanies(w http.ResponseWriter, r *http.Request) {
 	}
 	// task 过滤：只保留在该任务里拥有资产的企业（修"选任务后企业 tab 仍显示别任务企业"）。
 	if taskID, _ := strconv.ParseInt(r.URL.Query().Get("task"), 10, 64); taskID > 0 {
-		if as := s.assetStore(); as != nil {
+		if as := s.assetStore(r); as != nil {
 			if ids, e := as.CompanyIDsForTask(taskID); e == nil {
 				kept := companies[:0]
 				for _, c := range companies {
@@ -61,7 +75,7 @@ func (s *Server) listCompanies(w http.ResponseWriter, r *http.Request) {
 // =====================================================================
 
 func (s *Server) createCompany(w http.ResponseWriter, r *http.Request) {
-	cs := s.companyStore()
+	cs := s.companyStore(r)
 	if cs == nil {
 		writeErr(w, 503, "database unavailable")
 		return
@@ -102,7 +116,7 @@ func (s *Server) createCompany(w http.ResponseWriter, r *http.Request) {
 // =====================================================================
 
 func (s *Server) getCompany(w http.ResponseWriter, r *http.Request) {
-	cs := s.companyStore()
+	cs := s.companyStore(r)
 	if cs == nil {
 		writeErr(w, 503, "database unavailable")
 		return
@@ -134,7 +148,7 @@ func (s *Server) getCompany(w http.ResponseWriter, r *http.Request) {
 // =====================================================================
 
 func (s *Server) addCompanyScope(w http.ResponseWriter, r *http.Request) {
-	cs := s.companyStore()
+	cs := s.companyStore(r)
 	if cs == nil {
 		writeErr(w, 503, "database unavailable")
 		return
@@ -176,7 +190,7 @@ func (s *Server) addCompanyScope(w http.ResponseWriter, r *http.Request) {
 // =====================================================================
 
 func (s *Server) deleteCompany(w http.ResponseWriter, r *http.Request) {
-	cs := s.companyStore()
+	cs := s.companyStore(r)
 	if cs == nil {
 		writeErr(w, 503, "database unavailable")
 		return
@@ -194,7 +208,7 @@ func (s *Server) deleteCompany(w http.ResponseWriter, r *http.Request) {
 
 	assetsDeleted := int64(0)
 	if req.DeleteAssets {
-		as := s.assetStore()
+		as := s.assetStore(r)
 		if as != nil {
 			assetsDeleted, err = as.DeleteByCompanyID(id)
 			if err != nil {
@@ -215,7 +229,7 @@ func (s *Server) deleteCompany(w http.ResponseWriter, r *http.Request) {
 // =====================================================================
 
 func (s *Server) reattribute(w http.ResponseWriter, r *http.Request) {
-	cs := s.companyStore()
+	cs := s.companyStore(r)
 	if cs == nil {
 		writeErr(w, 503, "database unavailable")
 		return
@@ -232,7 +246,7 @@ func (s *Server) reattribute(w http.ResponseWriter, r *http.Request) {
 // =====================================================================
 
 func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
-	as := s.assetStore()
+	as := s.assetStore(r)
 	if as == nil {
 		writeErr(w, 503, "database unavailable")
 		return
@@ -293,7 +307,7 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 // =====================================================================
 
 func (s *Server) assetCounts(w http.ResponseWriter, r *http.Request) {
-	as := s.assetStore()
+	as := s.assetStore(r)
 	if as == nil {
 		writeErr(w, 503, "database unavailable")
 		return
@@ -317,7 +331,7 @@ func (s *Server) assetCounts(w http.ResponseWriter, r *http.Request) {
 // =====================================================================
 
 func (s *Server) deleteAssets(w http.ResponseWriter, r *http.Request) {
-	as := s.assetStore()
+	as := s.assetStore(r)
 	if as == nil {
 		writeErr(w, 503, "database unavailable")
 		return
@@ -346,7 +360,7 @@ func (s *Server) deleteAssets(w http.ResponseWriter, r *http.Request) {
 // =====================================================================
 
 func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
-	as := s.assetStore()
+	as := s.assetStore(r)
 	if as == nil {
 		writeErr(w, 503, "database unavailable")
 		return
@@ -356,8 +370,8 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 		Assets []struct {
 			Type string `json:"type"`
 			// root_domain / subdomain
-			Domain      string `json:"domain"`
-			ICP         string `json:"icp"`
+			Domain      string   `json:"domain"`
+			ICP         string   `json:"icp"`
 			RecordType  string   `json:"record_type"`
 			RecordValue []string `json:"record_value"`
 			// ip

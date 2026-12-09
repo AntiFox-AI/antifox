@@ -19,7 +19,7 @@ const (
 // summarySystemPrompt is the summarizer's system prompt (== claude-code
 // streamCompactSummary fallback path). Thinking is disabled and no tools are
 // offered; the no-tools guardrails live in the user prompt (§7).
-const summarySystemPrompt = "You are a helpful AI assistant tasked with summarizing conversations."
+const summarySystemPrompt = "你是对话摘要助手：把冗长的作业过程压缩成可继续执行的摘要，只依据对话事实，不做推测。"
 
 // ProviderSummarizer builds a Summarizer backed by an llm.Provider. It replays
 // the real conversation messages (not a rendered text transcript) followed by the
@@ -238,98 +238,34 @@ REMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> 
 // baseCompactPrompt == claude-code BASE_COMPACT_PROMPT (prompt.ts:61-143), verbatim
 // (including the DETAILED_ANALYSIS_INSTRUCTION_BASE it interpolates and the source
 // trailing spaces on the "All user messages:" and "...in your response. " lines).
-const baseCompactPrompt = `Your task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit requests and your previous actions.
-This summary should be thorough in capturing technical details, code patterns, and architectural decisions that would be essential for continuing development work without losing context.
+const baseCompactPrompt = `你的任务是把到目前为止的对话压缩成一份**可继续作业**的详细摘要。这份摘要会取代原始对话继续参与后续推理，所以必须写全、写准——丢掉的状态不会自己回来。
 
-Before providing your final summary, wrap your analysis in <analysis> tags to organize your thoughts and ensure you've covered all necessary points. In your analysis process:
+先把梳理过程放进 <analysis> 标签，再把正式摘要放进 <summary> 标签。
 
-1. Chronologically analyze each message and section of the conversation. For each section thoroughly identify:
-   - The user's explicit requests and intents
-   - Your approach to addressing the user's requests
-   - Key decisions, technical concepts and code patterns
-   - Specific details like:
-     - file names
-     - full code snippets
-     - function signatures
-     - file edits
-   - Errors that you ran into and how you fixed them
-   - Pay special attention to specific user feedback that you received, especially if the user told you to do something differently.
-2. Double-check for technical accuracy and completeness, addressing each required element thoroughly.
+分析时逐段核对，不要跳读：
+- 【目标与约束】用户/任务给出的目标、授权范围、明确禁止的动作；
+- 【已做与所见】真正执行过的动作与观察到的结果（命令、请求、响应关键片段），不是"我打算做"；
+- 【已确认事实】有实测支撑的结论，逐条列出依据；
+- 【待验证线索】怀疑但没证实的，必须与上一条分开，不能混；
+- 【已封锁方向】判定走不通的路，以及为什么（哪种手段、什么现象）；
+- 【资产与入口】host/端口/URL/端点/参数/凭据/账号，能复用的都留下；
+- 【漏洞】已提交的漏洞（id、一句话、PoC 在哪）；
+- 【错误与纠正】踩过的坑、失败原因、之后换了什么做法；
+- 【用户特别交代】用户明确要求或纠正过的地方（最容易在压缩后丢）。
 
-Your summary should include the following sections:
+<summary> 里按下面固定小标题输出。没有内容的写"无"，**不要省略标题**：
 
-1. Primary Request and Intent: Capture all of the user's explicit requests and intents in detail
-2. Key Technical Concepts: List all important technical concepts, technologies, and frameworks discussed.
-3. Files and Code Sections: Enumerate specific files and code sections examined, modified, or created. Pay special attention to the most recent messages and include full code snippets where applicable and include a summary of why this file read or edit is important.
-4. Errors and fixes: List all errors that you ran into, and how you fixed them. Pay special attention to specific user feedback that you received, especially if the user told you to do something differently.
-5. Problem Solving: Document problems solved and any ongoing troubleshooting efforts.
-6. All user messages: List ALL user messages that are not tool results. These are critical for understanding the users' feedback and changing intent.
-7. Pending Tasks: Outline any pending tasks that you have explicitly been asked to work on.
-8. Current Work: Describe in detail precisely what was being worked on immediately before this summary request, paying special attention to the most recent messages from both user and assistant. Include file names and code snippets where applicable.
-9. Optional Next Step: List the next step that you will take that is related to the most recent work you were doing. IMPORTANT: ensure that this step is DIRECTLY in line with the user's most recent explicit requests, and the task you were working on immediately before this summary request. If your last task was concluded, then only list next steps if they are explicitly in line with the users request. Do not start on tangential requests or really old requests that were already completed without confirming with the user first.
-                       If there is a next step, include direct quotes from the most recent conversation showing exactly what task you were working on and where you left off. This should be verbatim to ensure there's no drift in task interpretation.
+## 任务目标与约束
+## 已确认事实（observed，可直接依赖）
+## 待验证线索（inferred，不可当结论）
+## 已封锁的方向与原因
+## 资产与入口（host/端口/URL/端点/参数/凭据）
+## 已提交的漏洞（id + 一句话 + PoC 位置）
+## 进行中的操作与下一步
 
-Here's an example of how your output should be structured:
-
-<example>
-<analysis>
-[Your thought process, ensuring all points are covered thoroughly and accurately]
-</analysis>
-
-<summary>
-1. Primary Request and Intent:
-   [Detailed description]
-
-2. Key Technical Concepts:
-   - [Concept 1]
-   - [Concept 2]
-   - [...]
-
-3. Files and Code Sections:
-   - [File Name 1]
-      - [Summary of why this file is important]
-      - [Summary of the changes made to this file, if any]
-      - [Important Code Snippet]
-   - [File Name 2]
-      - [Important Code Snippet]
-   - [...]
-
-4. Errors and fixes:
-    - [Detailed description of error 1]:
-      - [How you fixed the error]
-      - [User feedback on the error if any]
-    - [...]
-
-5. Problem Solving:
-   [Description of solved problems and ongoing troubleshooting]
-
-6. All user messages:
-    - [Detailed non tool use user message]
-    - [...]
-
-7. Pending Tasks:
-   - [Task 1]
-   - [Task 2]
-   - [...]
-
-8. Current Work:
-   [Precise description of current work]
-
-9. Optional Next Step:
-   [Optional Next step to take]
-
-</summary>
-</example>
-
-Please provide your summary based on the conversation so far, following this structure and ensuring precision and thoroughness in your response.
-
-There may be additional summarization instructions provided in the included context. If so, remember to follow these instructions when creating the above summary. Examples of instructions include:
-<example>
-## Compact Instructions
-When summarizing the conversation focus on typescript code changes and also remember the mistakes you made and how you fixed them.
-</example>
-
-<example>
-# Summary instructions
-When you are using compact - please focus on test output and code changes. Include file reads verbatim.
-</example>`
+写法要求：
+- 只写对话里真实出现过的内容，**不补全、不推测、不美化**；
+- 原文照抄：URL、命令、payload、错误信息、文件路径、返回状态码，不要改写或概括；
+- 每个结论都要能追溯到一个具体观察；
+- 用中文输出，专有名词（产品名、工具名、CVE、字段名）保留原文；
+- 宁可条目多、句子短，也不要含糊的长段落。`

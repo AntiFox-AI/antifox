@@ -126,6 +126,9 @@ func toResponsesInput(msgs []Message) []orInputItem {
 func (p *openaiResponsesProvider) setHeaders(r *http.Request) {
 	r.Header.Set("content-type", "application/json")
 	r.Header.Set("authorization", "Bearer "+p.cfg.APIKey)
+	// Both the streaming and the non-streaming path go through here, so custom
+	// headers cover the whole protocol with one call.
+	ApplyCustomHeaders(r, p.cfg.CustomHeaders)
 }
 
 // ---- streaming ----

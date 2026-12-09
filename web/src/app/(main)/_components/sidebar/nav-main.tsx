@@ -5,6 +5,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 
 import { ChevronRight, MailIcon, PlusCircleIcon } from "lucide-react";
+import { getSpaceId } from "@/hooks/use-space";
 import { api } from "@/lib/api";
 
 import { Button } from "@/components/ui/button";
@@ -168,6 +169,12 @@ function InterceptPendingBadge() {
   React.useEffect(() => {
     let live = true;
     async function poll() {
+      // 待审批是**空间维度**的数据：没有选中空间时（总览页、空间列表）后端会返回 400。
+      // 这里直接跳过，既避免每 5 秒一次的无谓报错噪音，也不影响空间内页面的徽标。
+      if (!getSpaceId()) {
+        if (live) setCount(0);
+        return;
+      }
       try {
         const list = await api.interceptPending();
         if (live) setCount(list.length);

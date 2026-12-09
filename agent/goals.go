@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"strings"
 
+	"antifox/db"
 	"antifox/engine/agentcore"
 	acperm "antifox/engine/permission"
 	actool "antifox/engine/tool"
-	"antifox/db"
 )
 
 // goalsDefaultTmpl is the built-in EDITABLE body (段 [A]) of the goals-decomposer
@@ -28,6 +28,11 @@ const goalsDefaultTmpl = `你是渗透测试目标分解器。你的职责是从
 - 存在多个**相互独立**的最终交付物 → 分别列出
 - 能对应明确漏洞类的标注 vulnclass；信息收集/业务逻辑类目标留空
 - 严禁臆造用户未提及的目标
+
+**每个目标必须附一行"达成判据"**（字段 acceptance）：写清怎样算达成——可核验的命令/响应/
+数据/配置项，而不是"发现问题""完成测试"这种过程描述。写不出判据说明目标还不够具体，
+应当改写到能核验为止（例：acceptance = "能未授权读取 /api/admin/users 并取到任意用户手机号"）。
+后续 prove_goal 会拿这条判据对照，含糊的目标只会让收尾判定来回扯皮。
 
 调用 set_goals 提交结果。`
 

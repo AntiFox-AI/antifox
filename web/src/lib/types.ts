@@ -1,7 +1,7 @@
 // AntiFox domain model — types used across the UI.
 // Derived from the functional spec (section 7: 关键数据形状).
 
-export type TaskStatus = "created" | "running" | "paused" | "done" | "failed" | "timeout";
+export type TaskStatus = "created" | "running" | "paused" | "stalled" | "done" | "failed" | "timeout";
 export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
 
 export interface Task {
@@ -18,6 +18,8 @@ export interface Task {
   paused?: boolean;
   active?: boolean;
   in_flight?: number;
+  open_intents?: number;
+  running_intents?: number;
   last_activity?: string;
   stalled?: boolean;
   goals_total?: number;
@@ -134,6 +136,18 @@ export interface Asset {
   params?: Record<string, unknown>[];
   extra?: Record<string, unknown>;
   last_seen: string;
+  /** 优先级 P0-P4（方案 A）：P0 最可能出洞、P4 打不动直接跳过 */
+  priority?: string;
+  /** 优先级原始分 0-100（同档内排序用） */
+  priority_score?: number;
+  /** 渗透测试时间；为空 = 还没测过（覆盖度的分母） */
+  reviewed_at?: string;
+  /** 大模型测试结论：vuln/clean/unreachable/skipped（与 reviewed_at 配对） */
+  review_result?: string;
+  /** XSS 基线扫描时间（与 reviewed_at 正交：扫过 ≠ 测过） */
+  xss_scanned_at?: string;
+  /** XSS 基线扫描结果：found/clean/failed */
+  xss_scan_result?: string;
 }
 
 // 公司资产范围规则的一条（归属唯一真值来源）。
@@ -141,9 +155,9 @@ export interface ScopeRow {
   id: number;
   company_id: number;
   kind: "domain" | "ip" | "cidr";
-  domain?: string;  // kind=domain 时有值
-  net?: string;     // kind=ip|cidr 时有值
-  raw: string;      // 原始用户输入，用于显示和回填
+  domain?: string; // kind=domain 时有值
+  net?: string; // kind=ip|cidr 时有值
+  raw: string; // 原始用户输入，用于显示和回填
   reason?: string;
 }
 
@@ -185,6 +199,8 @@ export interface Finding {
   summary: string;
   evidence: string;
   intent_id?: string;
+  /** 该意图在本任务内的连续序号（1..N）；跨空间不重置，UI 优先显示它 */
+  intent_seq?: number;
   param_id?: string;
   task_id?: string;
   task_description?: string;
@@ -193,6 +209,11 @@ export interface Finding {
   enr_name?: string;
   enr_target?: string;
   status?: FindingStatus;
+  /** AI 验证状态：ai_unverified=工具扫到但 AI 没判；ai_confirmed=AI 确认；ai_rejected=AI 判不是漏洞。
+   *  空=与 AI 验证无关（智能体自己上报的漏洞）。 */
+  verify_state?: VerifyState;
+  /** 证据等级：machine_verified=可机器复核；text_only=只有文字描述。 */
+  evidence_level?: EvidenceLevel;
   enriched?: boolean;
   cvss_score?: number;
   evidence_count?: number;
@@ -200,6 +221,12 @@ export interface Finding {
 }
 
 export type FindingStatus = "open" | "confirmed" | "fixed" | "false_positive" | "ignored";
+
+/** 漏洞的 AI 验证状态，与 findingStatus（人工处置流程）是两件事。 */
+export type VerifyState = "ai_unverified" | "ai_confirmed" | "ai_rejected";
+
+/** 证据等级：报告默认只收 machine_verified。 */
+export type EvidenceLevel = "machine_verified" | "text_only";
 
 // Full structured enrichment (AI 分析 + human edits) for one finding.
 export interface Enrichment {
@@ -273,9 +300,9 @@ export type ActivityKind =
   | "thinking"
   | "result"
   | "user"
-  | "intent"            // LLM-generated exploration objective leading a worker session (UI-synthesized)
-  | "round"             // planner round boundary marker (engine-emitted)
-  | "usage"             // live cumulative token usage (per model turn); not rendered
+  | "intent" // LLM-generated exploration objective leading a worker session (UI-synthesized)
+  | "round" // planner round boundary marker (engine-emitted)
+  | "usage" // live cumulative token usage (per model turn); not rendered
   | "intercept_request"; // user-approval request from the intercept layer
 
 export interface Activity {
@@ -369,6 +396,8 @@ export interface Session {
   live: boolean;
   last_activity: string;
   intent_id?: string;
+  /** 该意图在本任务内的连续序号（1..N）；node id 是全库自增、跨空间不重置，UI 优先显示它 */
+  intent_seq?: number;
 }
 
 // ---- Security ----
@@ -471,7 +500,8 @@ export interface UpdateProgress {
 export interface LLMProfile {
   id: string;
   name: string;
-  format: "openai" | "anthropic";
+  // openai = Chat Completions；openai-responses = Responses API(/v1/responses，o 系列/gpt-5)
+  format: "openai" | "openai-responses" | "anthropic";
   base_url?: string;
   proxy?: string;
   model: string;
@@ -481,10 +511,18 @@ export interface LLMProfile {
   context_window_k?: number;
   // 思考模式: ""=默认(不发送) | "off"=关闭 | "low"/"medium"/"high"/"max"=开启并设强度
   reasoning_effort?: string;
+  // 沿用 ARTEX：思考开关与强度解耦，""/"enabled"/"disabled"
+  thinking_type?: string;
+  streaming?: boolean; // true=SSE 流式；false=stream:false 单包
+  max_tokens?: number; // 单次输出上限，0=不发送
+  max_tokens_field?: string; // ""=max_tokens | "max_completion_tokens"
   is_default: boolean;
   priority?: number; // LLM 轮询链序权重(越大越靠前;激活配置永远居首)
   pool_exclude?: boolean; // 不作为故障转移兜底目标
   session_header_key?: string; // 非空=每次请求带此头，头值为当前会话 session id(opencode 等网关用)
+  // 每个请求都带的额外 HTTP 头（头名→头值）。同名覆盖内置头（如 Authorization）；
+  // 动态会话头 session_header_key 在更后面写入，冲突时会话头优先。
+  custom_headers?: Record<string, string>;
 }
 
 // LLM 轮询(故障转移)链的一个成员 + 熔断状态。
@@ -541,6 +579,9 @@ export interface PromptVersion {
   ts: string;
   note: string;
   template_text: string;
+  /** seed=代码播种/重置，user=界面手改（升级不会覆盖 user） */
+  origin?: "seed" | "user" | string;
+  updated_by?: string;
 }
 
 export interface AgentDetail {
@@ -574,10 +615,10 @@ export interface MCPServer {
   description?: string;
   timeout_seconds?: number;
   enabled: boolean;
-  status?: string;       // '' | 'ok' | 'error'
-  status_at?: string;    // ISO timestamp
+  status?: string; // '' | 'ok' | 'error'
+  status_at?: string; // ISO timestamp
   status_error?: string; // error message
-  tools?: string[];      // mcp_tools_cache (names only, for the count)
+  tools?: string[]; // mcp_tools_cache (names only, for the count)
 }
 
 // MCP 调用统计（复用可观测性，类比 SkillStat）
@@ -604,12 +645,12 @@ export interface MCPTool {
 // Fields align with the agentskills.io open specification.
 // description covers both "what the skill does" and "when to use it".
 export interface SkillItem {
-  name: string;           // unique key = directory name
-  description?: string;   // required per spec; covers what + when to use
-  license?: string;       // optional: SPDX identifier or free text
+  name: string; // unique key = directory name
+  description?: string; // required per spec; covers what + when to use
+  license?: string; // optional: SPDX identifier or free text
   compatibility?: string; // optional: environment requirements
-  mcps?: string[];        // MCP server names this skill unlocks on load
-  files: string[];        // files in the skill directory
+  mcps?: string[]; // MCP server names this skill unlocks on load
+  files: string[]; // files in the skill directory
 }
 
 // Skill 调用统计（复用可观测性）
@@ -636,12 +677,12 @@ export interface Tool {
   description: string;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   schema: Record<string, any>; // full JSON-Schema (object with properties)
-  agents: string[];            // bound agent keys
+  agents: string[]; // bound agent keys
   enabled: boolean;
   kind?: "builtin" | "shell" | "command" | "script" | "http"; // 自定义工具类型
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  exec?: Record<string, any>;  // 自定义工具执行规格(kind!=builtin)
-  deferred?: boolean;          // schema 延迟(SearchExtraTools/ExecuteExtraTool)
+  exec?: Record<string, any>; // 自定义工具执行规格(kind!=builtin)
+  deferred?: boolean; // schema 延迟(SearchExtraTools/ExecuteExtraTool)
 }
 
 // ---- Stats ----
@@ -691,14 +732,14 @@ export interface InterceptPending {
 
 // InterceptApprovalRow enriches InterceptPending with conversation/task and rule context.
 export interface InterceptApprovalRow extends InterceptPending {
-  conv_title: string;      // "" if no linked conversation
-  conv_agent_key: string;  // "" if no linked conversation
-  rule_name: string;       // "" if rule was deleted
+  conv_title: string; // "" if no linked conversation
+  conv_agent_key: string; // "" if no linked conversation
+  rule_name: string; // "" if rule was deleted
 }
 
 // ── 资产同步 (ScopeSentry 数据源) ──────────────────────────────────────────────
 export interface SSProject {
-  id: string;        // MongoDB ObjectID — used as filter.project
+  id: string; // MongoDB ObjectID — used as filter.project
   name: string;
   logo?: string;
   AssetCount?: number;
@@ -707,7 +748,7 @@ export interface SSProject {
 
 export interface SSTask {
   id: string;
-  name: string;      // used as filter.task
+  name: string; // used as filter.task
   status?: number;
   progress?: number;
   creatTime?: string;
@@ -861,4 +902,133 @@ export interface KnowledgeLog {
   top_k: number;
   hits: number;
   created_at: string;
+}
+
+// ---- XScan 模块（XSS 基线扫描，工具驱动，无大模型参与） ----
+
+/** 某空间 XSS 基线扫描的进度快照（以 host 为单位，与扫描器粒度一致）。 */
+export interface XScanProgress {
+  total_hosts: number;
+  scanned_hosts: number;
+  unscanned_hosts: number;
+  found: number;
+  clean: number;
+  failed: number;
+  pending_candidates: number;
+}
+
+/** 扫描作业状态（内存态；进度以数据库为真相）。 */
+export interface XScanJob {
+  space_id: number;
+  state: "idle" | "running" | "stopped" | "finished" | "error";
+  started_at: number;
+  finished_at: number;
+  max: number;
+  retry_failed: boolean;
+  command: string;
+  last_line: string;
+  err?: string;
+  logs: string[];
+  /** 本轮要扫多少 host（= min(--max, 未扫数)，重试失败时会加上 failed） */
+  target_hosts?: number;
+  /** 开扫前已扫过的 host 数：百分比 = (当前已扫 - start_scanned) / target_hosts */
+  start_scanned?: number;
+  /** 该空间 host 总数 */
+  total_hosts?: number;
+  /** 重扫时清掉的数据计数 */
+  reset_counts?: XSSResetCounts;
+}
+
+/** 看板某一列的 host 条目。 */
+export interface XScanHost {
+  host: string;
+  result?: "found" | "clean" | "failed" | "";
+  scanned_at?: string;
+  assets: number;
+}
+
+export interface XScanStatus {
+  space_id: number;
+  job: XScanJob;
+  progress: XScanProgress;
+  running: boolean;
+}
+
+/** XScan 扫出来的待验证反射点（不是漏洞，验证通过才写 finding）。 */
+export interface XSSCandidate {
+  id: number;
+  space_id: number;
+  url: string;
+  param: string;
+  position: string;
+  xss_type: string;
+  payload?: string;
+  suggest_payload?: string;
+  description?: string;
+  hidden?: boolean;
+  status: "pending" | "verified" | "rejected";
+  reason?: string;
+  evidence?: string;
+  finding_id?: number;
+  /** 它登记出来的那条漏洞的 AI 验证状态（ai_unverified / ai_confirmed / 空）。 */
+  finding_verify_state?: VerifyState;
+  created_at?: string;
+  verified_at?: string;
+}
+
+/** 候选验证作业（工具取证 + 大模型裁决）。 */
+export interface XScanVerifyJob {
+  space_id: number;
+  state: "idle" | "running" | "stopped" | "finished" | "error";
+  started_at: number;
+  finished_at: number;
+  total: number;
+  done: number;
+  verified: number;
+  rejected: number;
+  inconclusive: number;
+  current: string;
+  last_line: string;
+  err?: string;
+  model?: string;
+  logs: string[];
+}
+
+/** 可选的验证模型（用户自选供应商，而不是只能走默认）。 */
+export interface XScanVerifyModel {
+  id: number;
+  name: string;
+  model: string;
+  format: string;
+}
+
+/** 重扫清理掉的条目数（确认弹窗与结果提示都要显示具体数字）。
+ *  只统计本功能（worker=xscan-verify）的数据：智能体上报的漏洞不在清理范围内。 */
+export interface XSSResetCounts {
+  assets: number;
+  candidates: number;
+  findings: number;
+}
+
+/** 扫描器可调参数（看板白名单）。 */
+export interface XScanConfigField {
+  key: string;
+  label: string;
+  help: string;
+  type: "int" | "bool" | "enum";
+  default: number | boolean | string;
+  min?: number;
+  max?: number;
+  options?: string[];
+  group: string;
+  /** 调这个有明显代价时的提示（例如关闭相似页去重会大幅拉长扫描）。 */
+  danger?: string;
+}
+
+export interface XScanConfig {
+  fields: XScanConfigField[];
+  /** 当前生效值（默认 + 覆盖）。 */
+  effective: Record<string, number | boolean | string>;
+  /** 仅被改过的项。 */
+  overrides: Record<string, number | boolean | string>;
 }

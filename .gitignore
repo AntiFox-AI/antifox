@@ -1,4 +1,5 @@
 # backend
+.cache/
 /data/
 *.db
 *.db-wal

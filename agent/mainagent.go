@@ -3,13 +3,15 @@ package agent
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 
+	"antifox/db"
 	"antifox/engine/agentcore"
 	"antifox/engine/llm"
 	"antifox/engine/permission"
 	actool "antifox/engine/tool"
 	"antifox/engine/transcript"
-	"antifox/db"
 )
 
 // MainAgent is the thin human-interface orchestrator (docs §4.2 / §7). The human
@@ -22,6 +24,8 @@ type MainAgent struct {
 	tx          *transcript.Store // raw LLM conversation persistence (nil = off)
 	window      int               // context window in tokens (for compaction)
 	maxTurns    int               // max agent turns per run (0 = unlimited)
+	maxTokens   int               // 单次回复输出上限(0=不发送，走网关默认)
+	nonStream   bool              // true=非流式单包请求(SSE 不稳的网关)
 	proxyAddr   string            // recording proxy for WebFetch (empty = direct)
 	proxyCACert string            // recording proxy's CA cert path (HTTPS verify)
 	webSearch   WebSearchOpts     // web_search tool backend selection (off by default)
@@ -35,6 +39,12 @@ func NewMainAgent(prov llm.Provider, model, workDir string, tx *transcript.Store
 // SetProxy points the main agent's WebFetch at the recording proxy plus the CA
 // cert it trusts to verify HTTPS through it (empty addr = direct).
 func (m *MainAgent) SetProxy(addr, caCert string) { m.proxyAddr, m.proxyCACert = addr, caCert }
+
+// SetGeneration applies the LLM profile's generation knobs: per-reply output cap
+// (0 = endpoint default) and non-streaming mode (gateways with flaky SSE).
+func (m *MainAgent) SetGeneration(maxTokens int, nonStreaming bool) {
+	m.maxTokens, m.nonStream = maxTokens, nonStreaming
+}
 
 // SetWebSearch selects the web_search backend for the main agent (off by default).
 func (m *MainAgent) SetWebSearch(o WebSearchOpts) { m.webSearch = o }
@@ -56,8 +66,8 @@ const mainAgentDefaultTmpl = `你是一个授权渗透测试系统的"主 agent"
 不要编造发现；只根据工具返回的真实数据与已验证的证据来记录和回答。`
 
 func mainAgentSystem(goal, workDir string) string {
-	body := renderSystem("mainagent", mainAgentDefaultTmpl, MainVars{Goal: goal})
-	return body + artifactSpec(workDir)
+	body, tail := promptParts("mainagent", workDir, "", goal)
+	return body + tail
 }
 
 // Chat handles one human message and returns the assistant reply. emit, if
@@ -65,6 +75,17 @@ func mainAgentSystem(goal, workDir string) string {
 // text / result) so the main-agent session shows its work — exactly like the
 // worker/planner sessions — not just the final answer.
 func (m *MainAgent) Chat(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal, message string, emit func(db.Activity), notify func()) (string, error) {
+	if as != nil {
+		ctx = WithSpace(ctx, as.SpaceID())
+	}
+	proxyAddr, proxyCACert, err := resolveSpaceProxy(ctx, m.proxyAddr, m.proxyCACert)
+	if err != nil {
+		return "", err
+	}
+	workDir := ResearchDir(m.workDir, SpaceFromContext(ctx))
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		return "", err
+	}
 	tsx := NewToolSet(ts, "human")
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
@@ -75,7 +96,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, as *db.AssetStore, t
 	base := append(tsx.MainAgentTools(), actool.DefaultTools()...)
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
-	system, boundary := deferredSystem(mainAgentSystem(goal, m.workDir), def)
+	system, boundary := deferredSystem(mainAgentSystem(goal, workDir), def)
 	opts := agentcore.Options{
 		Provider:        m.prov,
 		SystemPrompt:    system,
@@ -83,10 +104,12 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, as *db.AssetStore, t
 		Tools:           tools,
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
+		WorkingDir:      workDir,
+		ToolOutputDir:   filepath.Join(workDir, "cmd-output"),
 		PermissionMode:  permission.ModeBypass,
 		EnableWebFetch:  true, // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
-		WebFetchProxy:   m.proxyAddr,
-		WebFetchCACert:  m.proxyCACert,
+		WebFetchProxy:   proxyAddr,
+		WebFetchCACert:  proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
 		EnableWebSearch:    m.webSearch.Enabled,
@@ -94,10 +117,12 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, as *db.AssetStore, t
 		BraveSearchAPIKey:  m.webSearch.BraveKey,
 		TavilySearchAPIKey: m.webSearch.TavilyKey,
 		WebSearchProxy:     m.webSearch.Proxy,
-		BashEnv:           proxyEnv(m.proxyAddr, m.proxyCACert), // Bash 子命令默认走代理+信任 CA
-		MaxTurns:          m.maxTurns,                           // 0 = unlimited (configurable in agent management)
-		Compaction:        compactionConfig(m.window),           // long chats stay within the window
-		Todos:             actool.NewTodoStore(),                // 会话级临时待办（TodoWrite），纯规划用，退出即丢
+		BashEnv:            proxyEnv(proxyAddr, proxyCACert), // Bash 子命令默认走代理+信任 CA
+		MaxTurns:           m.maxTurns,                       // 0 = unlimited (configurable in agent management)
+		MaxTokens:          m.maxTokens,                      // 0 = 不发送，走网关默认
+		NonStreaming:       m.nonStream,                      // 非流式单包(SSE 不稳的网关)
+		Compaction:         compactionConfig(m.window),       // long chats stay within the window
+		Todos:              actool.NewTodoStore(),            // 会话级临时待办（TodoWrite），纯规划用，退出即丢
 		// 命中预算(步数)→ SDK 跑收尾:向用户输出一句进展总结。Prompt 与收尾轮数可后台编辑(默认 5 轮)。
 		Settlement: wrapupSettlement("mainagent", nil),
 	}

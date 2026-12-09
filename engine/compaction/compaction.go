@@ -56,12 +56,37 @@ func (c *Config) defaults() {
 	}
 }
 
-// compactableTools — tools whose results MicroCompact may clear. Mirrors
-// claude-code COMPACTABLE_TOOLS (file read, shell, grep/glob, web, edit/write);
-// deliberately excludes LS/MultiEdit/NotebookEdit.
+// compactableTools — tools whose results MicroCompact may clear (non-destructive:
+// the model can re-query them). Mirrors claude-code COMPACTABLE_TOOLS
+// (file read, shell, grep/glob, web, edit/write) and EXTENDS it with the
+// read-only query/scan tools this platform ships.
+//
+// 为什么必须扩展：claude-code 靠 LLM 摘要（AutoCompact）兜底，而 AutoCompact 一旦
+// 连续失败就会 tripped 永久停摆；此时唯一还能救命的就是 MicroCompact。实测一次
+// 信息收集任务：list_assets 887 次×1.6万字符、list_facts 1.9M 字符、recon_* 若干，
+// 这些**都不在旧白名单里**→ MicroCompact 清不掉 → AutoCompact 又 tripped → 上下文
+// 线性涨到 140 万 token/步，8904 步烧掉 126 亿 token。漏洞挖掘主要用 Bash/Read/Write
+// （旧白名单已覆盖）反而没事——所以这个缺口对"信息收集"的伤害远大于"漏洞挖掘"。
+//
+// 只加**可重新获取**的只读查询/采集类；绝不加 insert_assets / record_fact /
+// report_finding 这类"写入确认"——清掉会让模型忘记已经写过，导致重复落库。
 var compactableTools = map[string]bool{
 	"Read": true, "Bash": true, "Grep": true, "Glob": true,
 	"WebFetch": true, "WebSearch": true, "Edit": true, "Write": true,
+	// 资产/探索图查询（结果可随时重新查）
+	"list_assets": true, "list_companies": true, "list_facts": true,
+	"list_findings": true, "node_detail": true, "graph_overview": true,
+	// 过程检索（跨 work 复用，可重查）
+	"get_worker_trace": true, "list_worker_traces": true,
+	"search_all_worker_traces": true, "list_tasks": true,
+	"get_task_graph": true, "list_task_findings": true,
+	// 信息收集采集类（产物已落盘，需要时重跑或读文件）
+	"recon_passive_subs": true, "recon_dns": true, "recon_bruteforce": true,
+	"recon_probe_http": true, "recon_fofa": true, "recon_wayback": true,
+	"recon_js": true, "recon_dir": true, "recon_favicon": true,
+	"recon_scope": true, "recon_diff": true, "recon_to_assets": true,
+	// 研究记录查询（写入用 save_research，不在此）
+	"list_research": true,
 }
 
 const (
@@ -69,6 +94,11 @@ const (
 	microKeepRecent       = 5                                   // == claude-code KEEP_RECENT (compactable results kept)
 	toolResultGrowthGuess = 15000                               // == claude-code TOOL_RESULT_GROWTH_ESTIMATE
 	maxAutoCompactFails   = 3                                   // == claude-code MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES
+	// emergencyCompact 保留的最近工具结果条数。原为 12，对"24 轮意图 + 每轮多个工具"
+	// 来说太紧：清掉后模型会失去刚看过的判断依据（哪层失败了、哪个面可疑），
+	// 只能重查——反而更费 token 且更容易漏判。提到 24 让它至少覆盖一个完整意图窗口。
+	emergencyKeepToolResults = 24
+	emergencyClearedMarker   = "[Old tool result cleared by emergency compaction]"
 )
 
 // Compactor applies the strategy. Construct with New.
@@ -77,6 +107,12 @@ type Compactor struct {
 	summarize Summarizer
 	failures  int
 	tripped   bool
+	// trippedAtTok 记录触发 tripped 时的上下文大小。tripped 原本一旦置位就永久跳过
+	// 所有压缩（claude-code 同款行为），但那只适合"人工重启会话"的场景；本平台一个
+	// worker 会话可连跑数小时、上千步，摘要失败(如摘要请求自身 context_length_exceeded)
+	// 3 次后就永久停摆，上下文一路涨到 140 万 token/步。改成可恢复：只要实测上下文
+	// 回落到触发值的 70% 以下（说明 MicroCompact 生效了），就重试 AutoCompact。
+	trippedAtTok int
 }
 
 // New builds a Compactor. summarize may be nil to disable AutoCompact.
@@ -175,6 +211,12 @@ func (c *Compactor) Pre(ctx context.Context, msgs []llm.Message, lastInputTokens
 		return msgs
 	}
 	tok := c.count(msgs, lastInputTokens)
+	// tripped 可恢复：上下文明显回落后重新允许 AutoCompact。
+	if c.tripped && c.trippedAtTok > 0 && tok < c.trippedAtTok*7/10 {
+		c.tripped = false
+		c.failures = 0
+		c.trippedAtTok = 0
+	}
 	if tok <= c.microThreshold() {
 		return msgs
 	}
@@ -189,9 +231,78 @@ func (c *Compactor) Pre(ctx context.Context, msgs []llm.Message, lastInputTokens
 	if tok >= c.autoThreshold() || c.predictiveOver(tok) {
 		if out, ok := c.autoCompact(ctx, msgs, tok, "auto"); ok {
 			msgs = out
+			return msgs
+		}
+		// AutoCompact 不可用（无 summarizer / tripped / 范围为空 / 摘要失败）时的
+		// **硬兜底**：直接清掉最老的工具结果正文，不限于 compactableTools 白名单。
+		// 这是防"上下文无限膨胀烧光 token"的最后一道闸——摘要可以失败，但绝不能
+		// 让历史无上限地重发。非破坏性：正文落盘，模型需要时重新读/查。
+		if out, changed := c.emergencyCompact(msgs, tok); changed {
+			msgs = out
 		}
 	}
 	return msgs
+}
+
+// emergencyCompact 在 AutoCompact 不可用且上下文已越过 autoThreshold 时兜底：
+// 把最老的、尚未清理过的工具结果正文替换为占位符，**不区分工具白名单**。
+// 只保留最近 emergencyKeepToolResults 条工具结果，其余全部清空正文。
+// 非破坏性语义与 MicroCompact 一致（原始内容在 transcript / 落盘文件里）。
+func (c *Compactor) emergencyCompact(msgs []llm.Message, tok int) ([]llm.Message, bool) {
+	// 找出所有工具结果的位置。
+	var positions []int
+	for i, m := range msgs {
+		if llm.IsBoundaryMarker(m) {
+			continue
+		}
+		for _, b := range m.Content {
+			if b.Type == llm.BlockToolResult && len(b.Content) > 0 && !isClearedMarker(b) {
+				positions = append(positions, i)
+				break
+			}
+		}
+	}
+	if len(positions) <= emergencyKeepToolResults {
+		return msgs, false
+	}
+	drop := positions[:len(positions)-emergencyKeepToolResults]
+	out := make([]llm.Message, len(msgs))
+	copy(out, msgs)
+	cleared := 0
+	for _, idx := range drop {
+		msg := out[idx]
+		blocks := make([]llm.ContentBlock, len(msg.Content))
+		copy(blocks, msg.Content)
+		touched := false
+		for bi := range blocks {
+			if blocks[bi].Type != llm.BlockToolResult || len(blocks[bi].Content) == 0 {
+				continue
+			}
+			blocks[bi].Content = []llm.ContentBlock{
+				llm.TextBlock(emergencyClearedMarker),
+			}
+			touched = true
+		}
+		if touched {
+			msg.Content = blocks
+			out[idx] = msg
+			cleared++
+		}
+	}
+	return out, cleared > 0
+}
+
+// isClearedMarker reports whether a tool result already carries a cleared body.
+func isClearedMarker(b llm.ContentBlock) bool {
+	if len(b.Content) == 0 {
+		return true
+	}
+	for _, cb := range b.Content {
+		if cb.Text == microClearedMessage || cb.Text == emergencyClearedMarker {
+			return true
+		}
+	}
+	return false
 }
 
 // Reactive force-compacts after a prompt-too-long error by running one

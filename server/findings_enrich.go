@@ -86,11 +86,11 @@ func reportEnrichmentFromDB(e *db.FindingEnrichment) *report.Enrichment {
 	obj := map[string]json.RawMessage{
 		"title": mj(e.Name), "target": mj(e.Target), "module": mj(e.Module),
 		"cvss_score": mj(e.CVSSScore), "cvss_vector": mj(e.CVSSVector),
-		"cvss_metrics": rawOrRM(e.CVSSMetrics, "{}"),
-		"description":  rawOrRM(e.Description, "[]"),
-		"test_process": rawOrRM(e.TestProcess, "[]"),
+		"cvss_metrics":  rawOrRM(e.CVSSMetrics, "{}"),
+		"description":   rawOrRM(e.Description, "[]"),
+		"test_process":  rawOrRM(e.TestProcess, "[]"),
 		"risk_analysis": rawOrRM(e.RiskAnalysis, "[]"),
-		"remediation":  rawOrRM(e.Remediation, "[]"),
+		"remediation":   rawOrRM(e.Remediation, "[]"),
 	}
 	b, _ := json.Marshal(obj)
 	var enr report.Enrichment
@@ -117,12 +117,12 @@ func (s *Server) findingDetail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "无效的 finding id")
 		return
 	}
-	f, err := s.m.pg.GetFindingByNodeID(id)
+	f, err := s.spaceDB(r).GetFindingByNodeID(id)
 	if err != nil || f == nil {
 		writeErr(w, 404, "未找到漏洞")
 		return
 	}
-	enr, _ := s.m.pg.GetFindingEnrichment(id)
+	enr, _ := s.spaceDB(r).GetFindingEnrichment(id)
 	// 结构化复现过程（agent 就地记录的 入口/前置/有序步骤/来源）直通前端，供"显式分步"渲染 +
 	// 每步证据挂载。空则前端回退到 enrichment.test_process 平铺展示。
 	var repro any
@@ -144,9 +144,9 @@ func (s *Server) findingDetail(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if !hasResolved {
-				if tr := s.m.Traffic(); tr != nil && f.TaskID != nil {
+				if tr, _ := s.m.Traffic().ForSpace(s.spaceDB(r).SpaceID()); tr != nil && f.TaskID != nil {
 					since := f.CreatedAt
-					if tk, err := s.m.pg.GetTask(*f.TaskID); err == nil && tk.FirstRunAt != nil {
+					if tk, err := s.spaceDB(r).GetTask(*f.TaskID); err == nil && tk != nil && tk.FirstRunAt != nil {
 						since = *tk.FirstRunAt
 					}
 					refs := make([]traffic.StepRef, len(rp.Steps))
@@ -177,7 +177,12 @@ func (s *Server) findingDetail(w http.ResponseWriter, r *http.Request) {
 // the full time/order context that view-time guessing lacks. Returns the reproduction
 // with steps[].exchange_id filled where matched; unchanged on any failure.
 func (s *Server) resolveFindingTraffic(taskID int64, repro json.RawMessage) json.RawMessage {
-	tr := s.m.Traffic()
+	t, ok := s.m.Task(strconv.FormatInt(taskID, 10))
+	if !ok {
+		return repro
+	}
+	pg := s.m.pg.ForSpace(t.SpaceID)
+	tr, _ := s.m.Traffic().ForSpace(t.SpaceID)
 	if tr == nil || taskID <= 0 {
 		return repro
 	}
@@ -188,7 +193,7 @@ func (s *Server) resolveFindingTraffic(taskID int64, repro json.RawMessage) json
 	// Task traffic window: [first_run_at|created_at, now]. The window plus step order
 	// disambiguates repeated identical requests (e.g. many identical requests to one endpoint).
 	since := time.Now().Add(-24 * time.Hour) // fallback if the task row is missing
-	if tk, err := s.m.pg.GetTask(taskID); err == nil {
+	if tk, err := pg.GetTask(taskID); err == nil && tk != nil {
 		if tk.FirstRunAt != nil {
 			since = *tk.FirstRunAt
 		} else {
@@ -228,7 +233,18 @@ func (s *Server) findingSetupTraffic(taskID int64) string {
 	if s.m == nil || s.m.traffic == nil {
 		return ""
 	}
-	hosts, _ := s.m.Assets().HostsForTask(taskID)
+	t, ok := s.m.Task(strconv.FormatInt(taskID, 10))
+	if !ok {
+		return ""
+	}
+	tr, err := s.m.traffic.ForSpace(t.SpaceID)
+	if err != nil {
+		return ""
+	}
+	hosts, _ := s.m.pg.AssetsForSpace(t.SpaceID).HostsForTask(taskID)
+	if len(hosts) == 0 {
+		return ""
+	}
 	kws := []string{"register", "signup", "regist", "authenticate", "/login", "forgetPassword", "sendOtp", "/otp", "captcha", "addUsernamePassw", "createUser", "user/add"}
 	var b strings.Builder
 	seen := map[string]bool{}
@@ -236,9 +252,9 @@ func (s *Server) findingSetupTraffic(taskID int64) string {
 		var rows []traffic.ExchangeMeta
 		var err error
 		if len(hosts) > 0 {
-			rows, _, err = s.m.traffic.PageHosts(hosts, "", kw, traffic.TrafficFilter{}, 0, 3)
+			rows, _, err = tr.PageHosts(hosts, "", kw, traffic.TrafficFilter{}, 0, 3)
 		} else {
-			rows, _, err = s.m.traffic.Page("", "", kw, traffic.TrafficFilter{}, 0, 3)
+			rows, _, err = tr.Page("", "", kw, traffic.TrafficFilter{}, 0, 3)
 		}
 		if err != nil {
 			continue
@@ -248,7 +264,7 @@ func (s *Server) findingSetupTraffic(taskID int64) string {
 				continue
 			}
 			seen[ex.ID] = true
-			req, resp, e := s.m.traffic.Get(ex.ID)
+			req, resp, e := tr.Get(ex.ID)
 			if e != nil {
 				continue
 			}
@@ -276,7 +292,7 @@ func (s *Server) findingEnrich(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "无效的 finding id")
 		return
 	}
-	f, err := s.m.pg.GetFindingByNodeID(id)
+	f, err := s.spaceDB(r).GetFindingByNodeID(id)
 	if err != nil || f == nil {
 		writeErr(w, 404, "未找到漏洞")
 		return
@@ -296,7 +312,7 @@ func (s *Server) findingEnrich(w http.ResponseWriter, r *http.Request) {
 	snap := *job
 	s.enrichMu.Unlock()
 
-	go s.runEnrich(id, f, locale, company)
+	go s.runEnrich(s.spaceDB(r), id, f, locale, company)
 	writeJSON(w, 202, snap)
 }
 
@@ -309,6 +325,9 @@ func (s *Server) findingEnrichStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "无效的 finding id")
 		return
 	}
+	if !s.requireFindingInSpace(w, r, id) {
+		return
+	}
 	s.enrichMu.Lock()
 	j := s.enrichJobs[id]
 	s.enrichMu.Unlock()
@@ -317,7 +336,7 @@ func (s *Server) findingEnrichStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// no live job → report persisted result (done) or idle
-	if saved, _ := s.m.pg.GetFindingEnrichment(id); saved != nil {
+	if saved, _ := s.spaceDB(r).GetFindingEnrichment(id); saved != nil {
 		writeJSON(w, 200, enrichJob{Status: "done", Result: dtoFromEnrichment(saved)})
 		return
 	}
@@ -326,7 +345,7 @@ func (s *Server) findingEnrichStatus(w http.ResponseWriter, r *http.Request) {
 
 // runEnrich performs the actual AI enrichment on the server's background ctx and
 // records the outcome in the job (and PG). It never touches the request lifecycle.
-func (s *Server) runEnrich(id int64, f *db.DBFinding, locale, company string) {
+func (s *Server) runEnrich(pg *db.DB, id int64, f *db.DBFinding, locale, company string) {
 	fail := func(msg string) {
 		s.enrichMu.Lock()
 		if j := s.enrichJobs[id]; j != nil {
@@ -346,22 +365,22 @@ func (s *Server) runEnrich(id int64, f *db.DBFinding, locale, company string) {
 	// (test_process comes deterministically from the captured 复现过程 or raw PoC), so we
 	// no longer pull SetupContext traffic to have the AI rebuild 前置条件.
 	// 只喂"请求(全)+响应(截断)+小结"、去掉思考噪音——更小、更省、且带真实响应(更准)。
-	in.Transcript = s.m.pg.FindingReproTranscript(id, 22000)
-	enr := report.EnrichFinding(s.ctx, s.m.pg, s.skillDir, locale, in, company)
+	in.Transcript = pg.FindingReproTranscript(id, 22000)
+	enr := report.EnrichFinding(s.ctx, pg, s.skillDir, locale, in, company)
 	if strings.TrimSpace(enr.Title) == "" && len(enr.Description) == 0 {
 		fail("AI 分析失败（未配置 LLM 或模型未返回内容，可能超时）")
 		return
 	}
 	row := dbEnrichmentFromReport(id, enr)
 	// keep any prior human status if this finding was already triaged
-	if prev, _ := s.m.pg.GetFindingEnrichment(id); prev != nil && prev.Status != "" {
+	if prev, _ := pg.GetFindingEnrichment(id); prev != nil && prev.Status != "" {
 		row.Status = prev.Status
 	}
-	if err := s.m.pg.UpsertFindingEnrichment(row); err != nil {
+	if err := pg.UpsertFindingEnrichment(row); err != nil {
 		fail("保存失败: " + err.Error())
 		return
 	}
-	saved, _ := s.m.pg.GetFindingEnrichment(id)
+	saved, _ := pg.GetFindingEnrichment(id)
 	s.enrichMu.Lock()
 	if j := s.enrichJobs[id]; j != nil {
 		j.Status, j.Result = "done", dtoFromEnrichment(saved)
@@ -394,6 +413,9 @@ func (s *Server) findingUpdate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "无效的 finding id")
 		return
 	}
+	if !s.requireFindingInSpace(w, r, id) {
+		return
+	}
 	var body struct {
 		Name     string `json:"name"`
 		Target   string `json:"target"`
@@ -405,16 +427,16 @@ func (s *Server) findingUpdate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
-	if err := s.m.pg.UpdateFindingEnrichmentFields(id, strings.TrimSpace(body.Name),
+	if err := s.spaceDB(r).UpdateFindingEnrichmentFields(id, strings.TrimSpace(body.Name),
 		strings.TrimSpace(body.Target), strings.TrimSpace(body.Severity), strings.TrimSpace(body.Status)); err != nil {
 		writeErr(w, 500, "保存失败: "+err.Error())
 		return
 	}
-	saved, _ := s.m.pg.GetFindingEnrichment(id)
+	saved, _ := s.spaceDB(r).GetFindingEnrichment(id)
 
 	enriching := false
 	if strings.TrimSpace(body.Status) == "confirmed" && !enrichmentHasProse(saved) {
-		if f, err := s.m.pg.GetFindingByNodeID(id); err == nil && f != nil {
+		if f, err := s.spaceDB(r).GetFindingByNodeID(id); err == nil && f != nil {
 			s.enrichMu.Lock()
 			if j := s.enrichJobs[id]; j == nil || j.Status != "analyzing" {
 				s.enrichJobs[id] = &enrichJob{Status: "analyzing", StartedAt: time.Now()}
@@ -422,9 +444,23 @@ func (s *Server) findingUpdate(w http.ResponseWriter, r *http.Request) {
 			}
 			s.enrichMu.Unlock()
 			if enriching {
-				go s.runEnrich(id, f, strings.TrimSpace(body.Locale), "")
+				go s.runEnrich(s.spaceDB(r), id, f, strings.TrimSpace(body.Locale), "")
 			}
 		}
 	}
 	writeJSON(w, 200, map[string]any{"enrichment": dtoFromEnrichment(saved), "enriching": enriching})
+}
+
+// requireFindingInSpace checks the owning finding before serving dependent data or files.
+func (s *Server) requireFindingInSpace(w http.ResponseWriter, r *http.Request, nodeID int64) bool {
+	pg := s.pg(w, r)
+	if pg == nil {
+		return false
+	}
+	f, err := pg.GetFindingByNodeID(nodeID)
+	if err != nil || f == nil {
+		writeErr(w, 404, "未找到漏洞")
+		return false
+	}
+	return true
 }

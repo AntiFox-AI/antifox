@@ -1,8 +1,51 @@
 package db
 
 import (
+	"database/sql"
+	"fmt"
 	"testing"
+	"time"
 )
+
+// openIsolatedTestDB creates a clean per-test PostgreSQL schema with the full
+// production schema (incl. space 1 and space migrations), never touching live data.
+func openIsolatedTestDB(t *testing.T) *DB {
+	t.Helper()
+	conn, err := sql.Open("pgx", testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.SetMaxOpenConns(1)
+	if err := conn.Ping(); err != nil {
+		_ = conn.Close()
+		t.Skipf("postgres unavailable: %v", err)
+	}
+	schema := fmt.Sprintf("antifox_test_%d", time.Now().UnixNano())
+	if _, err := conn.Exec(`CREATE SCHEMA "` + schema + `"`); err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := conn.Exec(`DROP SCHEMA "` + schema + `" CASCADE`); err != nil {
+			t.Error(err)
+		}
+		_ = conn.Close()
+	})
+	if _, err := conn.Exec(`SET search_path TO "` + schema + `"`); err != nil {
+		t.Fatal(err)
+	}
+	d := &DB{DB: conn, spaceID: 1}
+	if _, err := d.Exec(schemaSQL); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.InitSpaceSchema(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.InitAssetSpacesSchema(); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
 
 // testDSN returns the configured DSN, skipping the test when neither the env var
 // nor a config file supplies one (DSN no longer has a built-in default).

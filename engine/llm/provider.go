@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 )
 
 // StreamEventType enumerates the normalized streaming events every adapter
@@ -68,6 +69,12 @@ type Config struct {
 	// RateLimit, when set, bounds the request rate shared across every caller of
 	// the built Provider (per-second and/or per-minute). Retries do not count.
 	RateLimit *RateLimit
+	// RequestTimeout caps ONE model request end-to-end (request establishment +
+	// stream consumption). 0 = default 15 minutes; negative disables the cap.
+	// 这是防"假死"的最后一道闸：网关接了连接、回了响应头、然后流式 body 再也不结束，
+	// ResponseHeaderTimeout 拦不住这种情形，planner/worker 会永久阻塞在读取上（任务在
+	// UI 里一直 running 但零活动）。宁可超时失败让引擎重试，也不能无限等。
+	RequestTimeout time.Duration
 
 	// ThinkingType toggles extended/reasoning mode via the request's
 	// "thinking":{"type":...} field, for both formats. "" omits it (provider
@@ -77,11 +84,43 @@ type Config struct {
 	// to "reasoning_effort"; for Anthropic to "output_config":{"effort":...}.
 	// Typical values: low / medium / high / max.
 	ReasoningEffort string
+	// MaxTokensField selects the request key carrying the per-request output cap,
+	// openai format only: "" = max_tokens (default); "max_completion_tokens" =
+	// the newer key required by OpenAI reasoning models (its budget includes
+	// reasoning tokens). Ignored by anthropic / openai-responses, which name the
+	// field themselves.
+	MaxTokensField string
+
+	// CustomHeaders are extra HTTP headers sent on EVERY model request (streaming,
+	// non-streaming and retries alike). They are applied after the adapter sets its
+	// built-in headers, so a user-configured header intentionally wins — that is how
+	// you replace Authorization for a gateway with a different auth scheme, or add
+	// X-Tenant-ID / HTTP-Referer style routing hints.
+	//
+	// Pass the value through NormalizeCustomHeaders first; an unnormalized name
+	// (e.g. with a space) would be silently dropped by net/http.
+	CustomHeaders map[string]string
 
 	limiter *rateLimiter // built from RateLimit by NewProvider; shared via the provider
 }
 
 // retries returns the effective retry count (0 → default 3; negative → 0).
+// defaultRequestTimeout caps one model request end-to-end when Config.RequestTimeout
+// is left at 0. 15 分钟：足够 opus 级别的长思考 + 长输出 + 多轮工具往返中的单次请求，
+// 又能保证卡死的流在几分钟级被发现并重试，而不是挂到天荒地老。
+const defaultRequestTimeout = 15 * time.Minute
+
+// requestTimeout returns the effective per-request cap (0 = unlimited).
+func (c Config) requestTimeout() time.Duration {
+	if c.RequestTimeout < 0 {
+		return 0
+	}
+	if c.RequestTimeout == 0 {
+		return defaultRequestTimeout
+	}
+	return c.RequestTimeout
+}
+
 func (c Config) retries() int {
 	if c.MaxRetries == 0 {
 		return 3
@@ -155,8 +194,15 @@ func NewProvider(cfg Config) (Provider, error) {
 // an empty proxy falls back to the standard *_PROXY environment variables
 // (net/http's ProxyFromEnvironment). The transport is cloned from
 // http.DefaultTransport so it keeps the standard timeouts and connection pool.
+//
+// ResponseHeaderTimeout 是这里必须显式设的：http.DefaultTransport 没有这个超时，
+// 一旦网关接了连接却不回响应头（限流挂起、路由冷却、中间层黑洞），请求会永久阻塞，
+// 把 planner/worker 整条执行链卡死——表现就是任务在 UI 上永远 running 但没有任何
+// 活动。设成 3 分钟：足够慢网关和长思考模型排出首包，又能让挂起的请求失败重试。
+// 注意不要给 Client.Timeout：它覆盖整个 body 读取，会把正常的长流式输出切断。
 func defaultHTTPClient(proxy string) (*http.Client, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = 3 * time.Minute
 	if proxy == "" {
 		tr.Proxy = http.ProxyFromEnvironment
 		return &http.Client{Transport: tr}, nil

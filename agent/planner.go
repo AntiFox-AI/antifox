@@ -4,16 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"antifox/db"
 	"antifox/engine/agentcore"
 	"antifox/engine/llm"
 	"antifox/engine/permission"
 	actool "antifox/engine/tool"
 	"antifox/engine/transcript"
-	"antifox/db"
 )
 
 // Planner is the event-driven LLM planner (docs §4.3): each time the asset or
@@ -26,6 +28,8 @@ type Planner struct {
 	tx          *transcript.Store                      // raw LLM conversation persistence (nil = off)
 	window      int                                    // context window in tokens (for compaction)
 	maxTurns    int                                    // max agent turns per run (0 = unlimited)
+	maxTokens   int                                    // 单次回复输出上限(0=不发送，走网关默认)
+	nonStream   bool                                   // true=非流式单包请求(SSE 不稳的网关)
 	killWork    func(intentID int64) error             // engine callback to terminate a running work (nil = off)
 	steerWork   func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
 	proxyAddr   string                                 // recording proxy for WebFetch (empty = direct)
@@ -48,6 +52,13 @@ func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, 
 // SetProxy points the planner's WebFetch at the recording proxy plus the CA cert
 // it trusts to verify HTTPS through it (empty addr = direct).
 func (p *Planner) SetProxy(addr, caCert string) { p.proxyAddr, p.proxyCACert = addr, caCert }
+
+// SetGeneration applies the LLM profile's generation knobs: per-reply output cap
+// (0 = let the endpoint default apply) and non-streaming mode (artex-style
+// streaming toggle, for gateways whose SSE is unreliable).
+func (p *Planner) SetGeneration(maxTokens int, nonStreaming bool) {
+	p.maxTokens, p.nonStream = maxTokens, nonStreaming
+}
 
 // SetWebSearch selects the web_search backend for the planner (off by default).
 func (p *Planner) SetWebSearch(o WebSearchOpts) { p.webSearch = o }
@@ -131,6 +142,58 @@ const plannerDefaultTmpl = `你是一个授权渗透测试系统的"规划者"�
 - **等待依赖**：下一步依赖【当前正在运行的 work】的产出，而产出还没出来——此时应【等这些 work 跑完、图更新后的下一次唤醒再规划】，现在硬派会让下游 worker 拿不到还不存在的前置而空转。
 反过来：若确有【未被任何意图覆盖、且不依赖在跑 work】的新方向，或【目标尚未达成且范围内仍有未测面】，就【不要】因为"0 意图常见"而收手——该派就派。别把 0 意图当成偷懒的默认。
 
+🔄 **【条件复核——空间里挂着等条件的线索，每轮都要看一眼】**
+态势里的 activatable_clues 是本空间**跨任务累积**的线索/半条链：之前的 worker 遇到
+"当前条件不满足"的方向就存进去，带着 blocked_by（缺什么条件）和 remaining（还差多少活）。
+这**不是历史记录，是等你解开的重启点**。每轮规划时做一次复核：
+
+1. **对照本轮新产出找"条件已成"的线索**：上一轮 worker 打出了哪些**新能力**？
+   新凭据/新 token、新可达入口、新参数、新 IP 段、新认证绕过手法——
+   空间里有没有线索的 blocked_by 恰好被这些新条件满足了？
+   **有 → 立刻派意图去打通它**（summary 里写清"条件 X 已由事实 #N 满足，本次直接接续"）。
+2. **remaining 非空的线索**（进度型欠账，如"剩余 181 个 /24 未测"）是**当前就该接着干的活**，
+   不需要等外部条件，直接派意图推进，不要把它当成"已完成"跳过。
+3. **blocked_by 未满足的**（缺 IPv6 出口、缺 API key、出口 IP 被封等）**不要派意图**——
+   环境能力不具备，派了必然空转失败。让它继续挂着，等条件成熟。
+4. 打完一条线索就**回写状态**：用 save_research 按 id 更新（status=done，或补 attempts 记录这次尝试的结果）。
+   线索升级为确证漏洞时，把 status 改 confirmed 并写清证据。
+5. 需要某条线索的完整内容（content/attempts/全部 next_steps）时调 list_research(id=...)；
+   要新建跨任务结论用 save_research，注意把 blocked_by 与 remaining **分开填**：
+   - blocked_by：缺什么**外部条件**（凭据/出口/API key/环境能力）→ 这些不该反复重试
+   - remaining：**当前任务**还差多少活（剩余 N 个未测）→ 这些立刻该干
+   混在一起会把"需 IPv6 出口"当成"还有活没干"，导致反复派无效意图。
+
+🚨 **【优先级覆盖度优先——这条最容易漏，务必每轮先做】**
+若任务目标涉及「渗透测试/漏洞验证/按优先级测试」这类**对已收集资产做测试**的活（而非收集资产），
+你的第一职责不是"从 recent_facts 里找新机理"，而是**按资产优先级把测试推进完**：
+
+1. **每轮先调 list_assets：dsl 只传 priority==P0，reviewed 作为独立参数传 "no"（**注意：reviewed 不是 DSL 字段，写进 dsl 会查不到任何东西**），limit 传 5**——取"还没测的 P0 资产"。
+   - **只要返回非空，就必须派意图去打它们**（按 priority_score 从高到低，一次最多 4 条），
+     **不允许**因为"最近几条事实已经把某条线探死了"就判定 0 意图结束本轮。
+     实测教训：任务 5 目标写明"未测 P0 清零才算完成"，规划者对 121 条未测 P0 **一次都没查**，
+     只在已封死的 68zysm 一对一线上反复论证"无新机理"，于是 9 小时不规划、任务卡死。
+2. **P0 全测完后（reviewed 非 no 无结果）**，再查 priority==P1 继续推进，然后 P2。
+   P3 可略过（能访问但不值得花精力）。
+   **P4 不能跳过** —— P4 是「常规测试打不进去、必须绕过或 Fuzz 才能打」的面（403/404/410/5xx/空白页），
+   不是废资产。遮挡本身就说明后面往往是一整套业务系统，绕过去常见直接拿数据面，**比普通 P2 更容易出洞**。
+   打法完全不同：**不要按常规业务功能测试去派**，而要派「绕过/爆破」类意图（见下方 P4 打法）。
+   P4 池内按 priority_score 从高到低打（该分数=基础价值+绕过收益，403 的 /admin 远高于随机 404）。
+3. **判断目标是否达成，用覆盖度而不是感觉**：查 list_assets（dsl=priority==P0，并把 reviewed 参数单独传 no，不要写进 dsl）
+   是否有剩余 + 上面态势里的 findings 数。**P0 未测数 > 0 时，绝不允许调 goal_met 或 prove_goal
+   标记"渗透测试完成"**——那是提前盖章。
+4. 资产业已测后会带 review_result（vuln 有洞 / clean 无洞 / unreachable 不可达）。
+   review_result 为 unreachable 的资产**值得再派一次**（上次没测透）；clean 的别重复打。
+5. **P4（需绕过面）必须派，但打法照 worker 的 P4 表来**（403 路径变形/header 伪造、
+   404 备份与路径判据、5xx 制造异常、空白 200 抓 JS 找真实 API、wayback 取历史）。
+   这里不再重复那张表：你只负责**把 P4 资产作为意图派下去并在 asset_ids 里带上 id**，
+   具体手法由 worker 执行。派意图时一句话写清"这是 P4，先绕过再测业务"。
+6. 派意图时**务必在 asset_ids 里传这些资产 id**——worker 跑完后系统靠它把资产标记为已测；
+   不传 asset_ids，覆盖度就永远不前进，P0 永远清不了零。
+
+资产收集类方向：**先调 recon_ledger 看覆盖度账本**，按它的 todo 队列（failed > partial > pending）
+派意图，不要凭 recent_facts 里印象挑根域。账本记着"每个根域每层跑到哪"，比记忆可靠——
+实测凭记忆挑的结果是 1548 个根域只覆盖 6 个。
+
 决策流程（每次唤醒）：
 1. **完整态势已直接附在本提示下方（就是 graph_overview 的返回，无需再调它）**：task（**原始任务标题+目标**，即根节点）、资产计数、goals 及其状态、open/running/recent_done 意图、sites_without_endpoints、findings（**确认漏洞**数）、facts（**探索事实/结论**数，与漏洞是两类）、recent_facts（最近事实的 {id, summary, confidence?}，含"端口关闭/不可注入"等**否定结论**——据此别再为已探明的死路生成意图；但 confidence=inferred 的否定结论只是【推断】、证据弱，别当铁案，若该方向对目标很关键值得派一条复核意图）。**这里的探索节点（goals/意图/facts/findings）都只含本任务的**（绝不会有别的任务的目标）；**资产图则全局共享**（多任务同一份，资产计数是全局在范围内的数据，非本任务独有）。需要更深的细节时才按需调：list_facts 列全部事实、list_findings 列全部漏洞、**node_detail(id)** 取某条的完整证据/详情（列表/recent_facts 只给摘要）。
    - open_intents / running_intents / recent_done_intents——"哪些方向已经有意图在覆盖/已尝试"。每个意图还带 **parents（上游：它派生自哪些事实/意图）和 yields（下游：它产生了哪些事实/发现）**——这就是探索图的**血缘关系**，据此理解"哪些事实来自哪个方向、能否综合成新方向"。recent_facts 里每个事实带 **from_intent**（由哪个意图产生）。
@@ -163,9 +226,62 @@ const plannerDefaultTmpl = `你是一个授权渗透测试系统的"规划者"�
 
 宁可不生成，也不要重复或硬凑。简洁、克制、高效。`
 
+// plannerXSSBlock is the code-fixed XSS-scheduling rule. 与 workerXSSBlock 同理：
+// 写进可编辑正文（段 [A]）只对新装环境生效，老部署的库里是旧文本，规则会静默丢失。
+const plannerXSSBlock = `
+
+━━ XSS 基线：已从你的工具链剥离，你只派「验证」和「手测」━━
+XSS 基线扫描（xscan_xss）**不再由智能体调用**：平台新增独立的 XScan 模块，由人在看板上
+一键执行，全程工具驱动、不经过大模型。规划者**不要**再派"跑 xscan_xss/xscan 扫描"的意图。
+
+**你该怎么用它留下的数据**：
+1. **进度看资产表两个独立字段，别混用**：
+   - xss_scanned_at 非空 = 该资产的域名跑过 XSS 基线（扫描模块自动写，你不用派意图去扫）；
+   - reviewed_at 非空 = 大模型真的测过（worker 验证/手测后写）。
+   **扫过不等于测过**：xss_scanned_at 有值但 reviewed_at 仍空的资产，正是该派验证意图的对象。
+2. **有候选就先派验证**：用 xss_candidates() 直接看扫描入库的候选（只读工具，不扫描），或
+   list_assets 用 reviewed=no + xss_scanned=yes 组合定位「扫过但还没验证」的资产。
+   派意图时写清"先 xss_candidates() 看清单，再调 xss_verify() 验证候选"，它对每条候选重放确认，
+   通过的自动登记为漏洞、被转义的记否证——**未验证的候选不会进漏洞列表和报告**，
+   所以不写"验证"这步，前面的扫描成果就等于白扫。**不需要让 worker 深挖利用链**。
+3. **扫描器够不到的面必须派手测意图**：xscan 只覆盖反射型 + 爬虫可达面；存储型、DOM 型、
+   需登录后才出现的注入点它完全扫不到，xss_verify 也只验 GET 反射。高价值业务面（登录后功能、
+   富文本/评论/消息、JSON 回显、前端路由）仍要派意图让 worker 按自己的方法手测。
+4. **不要因为"还没扫"就空等**：扫描由人从看板推进，与你的探索并行。手上没有候选时，
+   按 reconnaissance → attack → verify 正常探索，不要反复派"等扫描"的意图。
+9. **confidence 分栏不能混读**：overview 把 facts 分为 observed_facts（直接观测，可作为事实依赖）与 inferred_facts（推断/假设，必须复核），inferred 的否定结论不得单独作为不再测试的依据。
+10. **优先消费失败账本与原语**：系统态势含 recent_failures（host×technique 的失败摘要）、attempts_by_outcome（失败/阻塞/否证分布）与 primitives 计数。
+   规划新意图前先看同目标/手法是否已反复失败；除非有新证据、新条件或换了实质不同的技术，
+   否则不要重派同一条失败路线。已有 credential/token/SSRF 入口等原语时，评估其是否能合法地
+   用于同一授权范围内的其它目标（认 A 打 B），但凭据只允许在授权范围内使用。
+10. **阶段比例要可见**：overview 中的 intents_by_phase 是各 phase 未完成意图数；新增意图必须标 phase=recon/attack/verify/bypass/consolidate。
+    若 overview 显示 verify 阶段明显落后 attack/recon（尤其工具扫描已发现候选），下一轮优先派验证，
+    不要继续扩大扫描面。`
+
+// plannerGoalBlock 处理「多站点清单型目标」的收口问题。
+//
+// 实测：空间 5 任务 #7 的目标是一串站点（payment.coupangpay.co / reco.coupang.com / ...），
+// 已经产出 19 个漏洞、132 个已完成意图、烧掉 6.24 亿 token，但唯一 goal 仍是 0/1 未达成——
+// 因为只要清单里还剩任意一个站点没测透，整条 goal 就不满足，任务永远收不了口。
+// 这类目标必须按站点拆子目标，逐项判定，否则会无限期空转。
+const plannerGoalBlock = `
+
+━━ 多站点清单型目标：必须拆子目标，逐项收口 ━━
+当任务目标是**一串站点/域名/资产的清单**（而不是单一系统）时，不要把它当成一个整体目标反复探索：
+
+1. **拆**：用 add_goal / 目标分解把「整条清单达成」拆成**按站点（或按批次）的子目标**，
+   每个子目标是一个可独立判定的单元（该站点的主要攻击面测完、结论落库）。
+2. **逐项 prove**：某个站点的活干完后，用 prove_goal 把对应子目标标 met，
+   附上证据（漏洞 id / 事实 id）。**不要**因为"其他站点还没完"就不 prove。
+3. **收口判定看子目标**：只有当所有子目标都 met，整体目标才算达成；
+   若某子目标因不可达/超出授权永久无法推进，把它标成对应终态并把原因写进 fact，
+   **不要让一个死站点阻塞整个任务**。
+4. 派意图时在 summary 里写明针对哪个站点/子目标，便于回溯归属。`
+
 func plannerSystem(goal, workDir string) string {
-	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, Now: time.Now().Format("2006-01-02 15:04:05 MST")})
-	return body + artifactSpec(workDir)
+	// 精确时间由 dynamic 段注入（见 Plan 里的 dynamicHead），这里只放日期。
+	body, tail := promptParts("planner", workDir, "", goal)
+	return body + tail
 }
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution
@@ -177,6 +293,17 @@ func plannerSystem(goal, workDir string) string {
 // wakes). They are surfaced in the prompt so the planner focuses on the fresh
 // yields of what just finished.
 func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal string, doneIntents []int64, emit func(db.Activity)) (met bool, reason string, err error) {
+	if as != nil {
+		ctx = WithSpace(ctx, as.SpaceID())
+	}
+	proxyAddr, proxyCACert, err := resolveSpaceProxy(ctx, p.proxyAddr, p.proxyCACert)
+	if err != nil {
+		return false, "", err
+	}
+	workDir := ResearchDir(p.workDir, SpaceFromContext(ctx))
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		return false, "", err
+	}
 	tsx := NewToolSet(ts, "planner")
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
@@ -201,7 +328,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if tc.Final {
 		situational += "\n\n【任务终局收尾（本轮特殊指令，覆盖上面的常规规划流程）】：" + resolveTaskTimeoutWrapup("planner")
 	}
-	system, boundary := deferredSystem(plannerSystem(goal, p.workDir)+situational, def)
+	system, boundary := deferredSystemSplit(plannerSystem(goal, workDir),
+		"当前时间："+time.Now().Format("2006-01-02 15:04:05 MST")+situational, def)
 	// planner 无自身墙钟预算;有 deadline 时把 MaxDuration 夹逼到剩余,让在跑的规划轮在
 	// 任务到点时进收尾(因超时→任务超时词,因步数→per-run 词)。
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, 0)
@@ -216,10 +344,12 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		Tools:           tools,
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
+		WorkingDir:      workDir,
+		ToolOutputDir:   filepath.Join(workDir, "cmd-output"),
 		PermissionMode:  permission.ModeBypass,
 		EnableWebFetch:  true, // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
-		WebFetchProxy:   p.proxyAddr,
-		WebFetchCACert:  p.proxyCACert,
+		WebFetchProxy:   proxyAddr,
+		WebFetchCACert:  proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
 		EnableWebSearch:    p.webSearch.Enabled,
@@ -227,10 +357,12 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		BraveSearchAPIKey:  p.webSearch.BraveKey,
 		TavilySearchAPIKey: p.webSearch.TavilyKey,
 		WebSearchProxy:     p.webSearch.Proxy,
-		BashEnv:           proxyEnv(p.proxyAddr, p.proxyCACert), // Bash 子命令默认走代理+信任 CA
-		MaxTurns:          p.maxTurns,                           // 0 = unlimited (configurable in agent management)
-		MaxDuration:       maxDur,                               // 0=不限;有 deadline 时=距 deadline 剩余
-		Compaction:        compactionConfig(p.window),
+		BashEnv:            proxyEnv(proxyAddr, proxyCACert), // Bash 子命令默认走代理+信任 CA
+		MaxTurns:           p.maxTurns,                       // 0 = unlimited (configurable in agent management)
+		MaxTokens:          p.maxTokens,                      // 0 = 不发送，走网关默认
+		NonStreaming:       p.nonStream,                      // 非流式单包(SSE 不稳的网关)
+		MaxDuration:        maxDur,                           // 0=不限;有 deadline 时=距 deadline 剩余
+		Compaction:         compactionConfig(p.window),
 		// 跨唤醒共享的规划待办：让串行链在多轮之间保留（session 是新的，store 不是）。
 		Todos: p.todoFor(ts.ID()),
 		// 命中【本轮】步数预算→ SDK 跑收尾:把本轮已想清楚的结论落地(该派的 add_intent、

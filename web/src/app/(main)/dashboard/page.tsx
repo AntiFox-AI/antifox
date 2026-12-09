@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import {
   ActivityIcon,
   ArrowUpRightIcon,
@@ -149,6 +150,22 @@ function SectionTitle({
 
 export default function DashboardPage() {
   const { t: tr } = useTranslation();
+  const searchParams = useSearchParams();
+
+  // 支持 ?space=N：URL 是**显式意图**，优先级高于 sessionStorage 里的上次选择。
+  // 场景：从总览/空间列表点「进入」带过来的参数、刷新页面、复制链接分享。
+  // 用一次 reload 落地，避免改写下面十几个 useEffect 的依赖数组（那样更容易漏）。
+  React.useEffect(() => {
+    const fromUrl = searchParams.get("space");
+    if (!fromUrl) return;
+    // 动态 import 避免 SSR 期触碰 sessionStorage
+    void import("@/hooks/use-space").then(({ getSpaceId, setSpaceId }) => {
+      if (getSpaceId() !== fromUrl) {
+        setSpaceId(fromUrl);
+        window.location.reload();
+      }
+    });
+  }, [searchParams]);
 
   const fmtRel = (ts?: string | number): string => {
     if (!ts) return "—";

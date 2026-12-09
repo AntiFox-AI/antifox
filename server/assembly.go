@@ -8,10 +8,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"antifox/engine/skill"
-	actool "antifox/engine/tool"
 	"antifox/agent"
 	"antifox/db"
+	"antifox/engine/skill"
+	actool "antifox/engine/tool"
 	"antifox/traffic"
 )
 
@@ -22,7 +22,7 @@ import (
 // hostTools, if set, returns runtime host tools (currently the traffic tools when
 // capture is on) to add to EVERY agent's base list — the DB tools table then
 // filters them per-agent binding. Empty/nil → no host tools this run (capture off).
-func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string)) {
+func wireAgentAugment(pg *db.DB, skillDir string, hostTools func(context.Context) ([]actool.CoreTool, map[string][]string)) {
 	agent.ToolAugment = func(ctx context.Context, agentKey string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
 		a, err := pg.GetAgentByKey(agentKey)
 		if err != nil || a == nil {
@@ -151,13 +151,13 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		// tools flagged deferred contribute their names to the deferred wiring so
 		// their schema is withheld (SearchExtraTools/ExecuteExtraTool), same as MCP.
 		if hostTools != nil {
-			ht, deferredBinds := hostTools()
+			ht, deferredBinds := hostTools(ctx)
 			extra = append(extra, ht...)
 			for name, boundAgents := range deferredBinds {
 				if !contains(boundAgents, a.Key) {
 					continue // only defer names this agent is actually bound to
 				}
-				allNames = append(allNames, name)    // schema withheld from the prompt
+				allNames = append(allNames, name)       // schema withheld from the prompt
 				globalNames = append(globalNames, name) // advertised in the deferred block
 				globalSet[name] = true
 				if unlock != nil {
@@ -237,7 +237,11 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 	// interactive_shell is on, so Bash points at shell_open for interactive programs
 	// without ever referencing a tool that isn't injected (§14.1/§14.2).
 	const bashInteractiveShellNote = "\n\n需要【交互输入】的程序（msfconsole / ssh 交互登录 / mysql、psql、python 等 REPL / 密码或 yes/no 提示 / nc 反弹 shell）不要用 Bash（它没有 stdin、会卡住），改用 shell_open 开交互会话（用完 shell_close）。一次性、非交互命令仍用 Bash。"
-	agent.ToolResolve = func(_ context.Context, agentKey string, tools []actool.CoreTool) []actool.CoreTool {
+	agent.ToolResolve = func(ctx context.Context, agentKey string, tools []actool.CoreTool) []actool.CoreTool {
+		domainReg := domainReg
+		if spaceID := agent.SpaceFromContext(ctx); spaceID > 0 {
+			domainReg = buildDomainReg(pg.AssetsForSpace(spaceID))
+		}
 		rows, err := pg.ListTools()
 		if err != nil {
 			log.Printf("[tools] 读取工具表失败，按代码默认放行: %v", err)
@@ -385,4 +389,30 @@ func jsonStrMap(raw json.RawMessage) map[string]string {
 		_ = json.Unmarshal(raw, &out)
 	}
 	return out
+}
+
+// subscriptionSkillListing 生成与运行期一致的技能清单文本（"Available skills:" + name: description），
+// 供后台「生效预览」展示——模型能看到的技能名/描述就是这一段。
+func subscriptionSkillListing(skillDir string, pg *db.DB, agentID int64) string {
+	names, _ := pg.AgentSkillNames(agentID)
+	if len(names) == 0 {
+		return "（该 agent 没有分配可见技能）"
+	}
+	want := map[string]bool{}
+	for _, n := range names {
+		want[n] = true
+	}
+	all, err := skill.LoadDir(skillDir)
+	if err != nil || all == nil {
+		return "（技能目录不可读：" + strings.Join(names, ", ") + "）"
+	}
+	var b strings.Builder
+	b.WriteString("Available skills:")
+	for _, sk := range all.List() {
+		if sk.Dir == "" || !want[filepath.Base(sk.Dir)] {
+			continue
+		}
+		b.WriteString("\n- " + sk.Name + ": " + sk.Description)
+	}
+	return b.String()
 }

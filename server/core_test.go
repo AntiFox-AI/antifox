@@ -20,7 +20,10 @@ func TestCoreTaskLifecyclePG(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	// 用 t.Cleanup 而不是 defer：Cleanup 是 LIFO，这里先注册 Close，后面注册的
+	// 删数据 cleanup 就会在 Close **之前**执行。用 defer Close 会让 DB 先关，
+	// 后面的删数据全部静默失败 → 每跑一次测试就在库里留一个垃圾空间+任务。
+	t.Cleanup(func() { m.Close() })
 	td := t.TempDir()
 	s := New(context.Background(), m, td, td)
 	h := s.Handler()
@@ -33,6 +36,21 @@ func TestCoreTaskLifecyclePG(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sign jwt: %v", err)
 	}
+	// 不能硬编码 X-Space-ID: 1 —— 生产库里 space 1 早已不存在（多空间重构后按需创建），
+	// 这会让建任务直接 404 space not found。这里自建一个临时空间并在结束时清掉。
+	sp, err := m.pg.CreateSpace("t-core-lifecycle-"+strconv.FormatInt(time.Now().UnixNano(), 10), "", "")
+	if err != nil {
+		t.Fatalf("create space: %v", err)
+	}
+	spaceID := strconv.FormatInt(sp.ID, 10)
+	t.Cleanup(func() {
+		_, _ = m.pg.Exec(`DELETE FROM findings WHERE space_id=$1`, sp.ID)
+		_, _ = m.pg.Exec(`DELETE FROM exploration_nodes WHERE exploration_id IN (SELECT id FROM explorations WHERE space_id=$1)`, sp.ID)
+		_, _ = m.pg.Exec(`DELETE FROM tasks WHERE space_id=$1`, sp.ID)
+		_, _ = m.pg.Exec(`DELETE FROM explorations WHERE space_id=$1`, sp.ID)
+		_, _ = m.pg.Exec(`DELETE FROM assets WHERE space_id=$1`, sp.ID)
+		_, _ = m.pg.Exec(`DELETE FROM spaces WHERE id=$1`, sp.ID)
+	})
 
 	do := func(method, path string, body any) (int, map[string]any) {
 		var r *http.Request
@@ -43,6 +61,7 @@ func TestCoreTaskLifecyclePG(t *testing.T) {
 			r = httptest.NewRequest(method, path, nil)
 		}
 		r.Header.Set("Authorization", "Bearer "+tok)
+		r.Header.Set("X-Space-ID", spaceID)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, r)
 		var out map[string]any
@@ -78,7 +97,9 @@ func TestCoreTaskLifecyclePG(t *testing.T) {
 	// the exploration owns goal node(s) — goal seeding is async, poll briefly
 	var goals []*db.Node
 	for i := 0; i < 30; i++ {
-		goals, err = m.pg.Exploration(expID).ListByKind("goal", 10)
+		// 必须用**该空间**的 store 查：ListByKind 带 space_id 过滤，
+		// 用基础 DB（默认空间）查临时空间的节点会永远返回 0。
+		goals, err = m.pg.ForSpace(sp.ID).Exploration(expID).ListByKind("goal", 10)
 		if err != nil || len(goals) > 0 {
 			break
 		}

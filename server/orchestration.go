@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
+	"antifox/agent"
 	"antifox/engine/permission"
 	actool "antifox/engine/tool"
-	"antifox/agent"
 )
 
 // jsonResult marshals v to a JSON tool result.
@@ -36,8 +36,17 @@ func jsonResult(v any) (actool.Result, error) {
 // decides who actually sees any of them.
 //
 //nolint:unused // used as the hostTools provider in wireAgentAugment
-func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
-	tools := append(s.m.HostTools(), s.orchestrationTools()...)
+func (s *Server) hostTools(ctx context.Context) ([]actool.CoreTool, map[string][]string) {
+	var tools []actool.CoreTool
+	if s.m.traffic != nil && s.m.TrafficEnabled() && agent.SpaceFromContext(ctx) > 0 {
+		if scoped, err := s.m.traffic.ToolsForSpace(agent.SpaceFromContext(ctx)); err == nil {
+			tools = append(tools, scoped...)
+		}
+	}
+	tools = append(tools, s.orchestrationTools()...)
+	tools = append(tools, s.researchTools()...)
+	// 覆盖度账本读取（A 方案）：决策前看进度，不靠上下文记忆挑目标。
+	tools = append(tools, s.reconLedgerTool())
 	tools = append(tools, s.platformTools()...) // 平台操作工具(建改 skill/工具/MCP，给 Auto 用)
 	custom, err := s.customTools()
 	if err != nil {
@@ -149,7 +158,7 @@ func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick fu
 		return actool.Errorf("task_id 为必填"), nil
 	}
 	t, ok := s.m.Task(head.TaskID)
-	if !ok {
+	if !ok || t.SpaceID != agent.SpaceFromContext(ctx) {
 		return actool.Errorf("task 不存在: " + head.TaskID), nil
 	}
 	var m map[string]json.RawMessage
@@ -158,7 +167,7 @@ func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick fu
 	inner, _ := json.Marshal(m)
 	tsx := agent.NewToolSet(t.Store, "orchestrator")
 	if s.m.Assets() != nil {
-		tsx.SetAssetStore(s.m.Assets(), s.m.Assets().Companies())
+		tsx.SetAssetStore(s.m.pg.AssetsForSpace(t.SpaceID), s.m.pg.CompaniesForSpace(t.SpaceID))
 	}
 	tsx.SetNotify(t.Notify) // hint writes wake this task's planner (no-op for read tools)
 	return pick(tsx).Call(ctx, inner, nil)
@@ -170,8 +179,8 @@ func (s *Server) toolListTasks() actool.CoreTool {
 	return roTool("list_tasks",
 		"列出所有任务(id/描述/目标/状态/运行时长/父任务/LLM 配置)，编排 agent 用它掌握全局、看哪些任务卡太久、各自用哪个 LLM。运行时长：运行中=创建→现在，终态=创建→最后活动(秒)。llm_profile：任务 planner/worker 用的配置名，(激活配置)=跟随全局激活。",
 		objSchema(map[string]any{}),
-		func(context.Context, json.RawMessage) (actool.Result, error) {
-			lastAct, _ := s.m.PG().LastActivityAll()
+		func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
+			lastAct, _ := s.m.pg.ForSpace(agent.SpaceFromContext(ctx)).LastActivityAll()
 			// id -> name to resolve each task's pinned LLM profile.
 			profName := map[int64]string{}
 			if profs, err := s.m.pg.ListProfiles(); err == nil {
@@ -180,7 +189,7 @@ func (s *Server) toolListTasks() actool.CoreTool {
 				}
 			}
 			out := make([]map[string]any, 0)
-			for _, t := range s.m.List() {
+			for _, t := range s.tasksInSpace(agent.SpaceFromContext(ctx)) {
 				status := s.deriveTaskStatus(t)
 				end := lastAct[t.ExpID]
 				if live := s.engine.LastActivity(t.ID); live > end {
@@ -240,7 +249,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			"llm_profile_id":  map[string]any{"type": "integer", "description": "可选：指定本子任务 planner/worker 用的 LLM 配置 id(见 list_llm_profiles)；留空则继承父任务、再回退全局激活配置"},
 			"timeout_seconds": map[string]any{"type": "integer", "description": "可选：任务级超时(秒)。到点后触发优雅收尾并进入 timeout 终态；留空或 0 = 不限时"},
 		}, "description", "goal"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				Description, Goal, ParentRef string
 				LLMProfileID                 json.RawMessage `json:"llm_profile_id"`
@@ -268,14 +277,23 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 					pin = pt.LLMProfileID
 				}
 			}
-			t, err := s.m.CreateTask("", a.Description, a.Goal, "", pin, a.TimeoutSeconds)
+			spaceID := agent.SpaceFromContext(ctx)
+			if spaceID <= 0 {
+				return actool.Errorf("research space required"), nil
+			}
+			if a.ParentRef != "" {
+				if parent, ok := s.m.Task(a.ParentRef); !ok || parent.SpaceID != spaceID {
+					return actool.Errorf("parent not found in this space"), nil
+				}
+			}
+			t, err := s.m.CreateTaskInSpace(spaceID, "", a.Description, a.Goal, "", pin, a.TimeoutSeconds)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			if a.ParentRef != "" {
 				t.ParentRef = a.ParentRef
 				if id, e := strconv.ParseInt(t.ID, 10, 64); e == nil {
-					_ = s.m.PG().SetParentRef(id, a.ParentRef)
+					_ = s.m.pg.ForSpace(spaceID).SetParentRef(id, a.ParentRef)
 				}
 			}
 			s.seed(t, a.Description+" "+a.Goal) // seed 初始资产，喂给事件驱动 loop
@@ -288,12 +306,12 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 func (s *Server) toolPauseTask() actool.CoreTool {
 	return wrTool("pause_task", "暂停指定任务(停止其 planner/worker 循环)。",
 		objSchema(map[string]any{"task_id": strParam("要暂停的任务 id")}, "task_id"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				TaskID string `json:"task_id"`
 			}
 			_ = json.Unmarshal(in, &a)
-			if _, ok := s.m.Task(a.TaskID); !ok {
+			if t, ok := s.m.Task(a.TaskID); !ok || t.SpaceID != agent.SpaceFromContext(ctx) {
 				return actool.Errorf("task 不存在: " + a.TaskID), nil
 			}
 			s.engine.Pause(a.TaskID)
@@ -361,22 +379,27 @@ func (s *Server) toolSearchWorkerTraces() actool.CoreTool {
 }
 
 // deriveTaskStatus mirrors listTasks' status derivation for the list_tasks tool.
+// deriveTaskStatus 与任务列表共用同一套派生逻辑（deriveTaskListState），
+// 避免总览把"引擎循环存在但没在干活"的空间算成运行中。
 func (s *Server) deriveTaskStatus(t *Task) string {
-	switch {
-	case isTerminalStatus(t.Status):
-		return t.Status
-	case t.Paused || s.engine.IsPaused(t.ID):
-		return "paused"
-	case s.engine.Ready() && s.engine.Started(t.ID):
-		return "running"
+	if t == nil {
+		return "created"
 	}
-	return "created"
+	open, running := taskIntentCounts(t)
+	paused := t.Paused || s.engine.IsPaused(t.ID)
+	return deriveTaskListState(t.Status, paused, s.engine.ReadyFor(t) && s.engine.Started(t.ID),
+		int(s.engine.inflightCount(t.ID)), open, running, s.engine.LastActivity(t.ID), time.Now().Unix()).status
 }
 
 // orchestrationToolSeeds seeds the cross-task tools into the tools table so they
 // are bindable per-agent (default: bound to nobody — opt-in for orchestration
 // agents). First-insert only, like the traffic seeds.
 func (s *Server) seedOrchestrationTools() {
+	researchAgents, _ := json.Marshal([]string{"auto", "planner", "worker", "mainagent"})
+	for _, t := range s.researchTools() {
+		schema, _ := json.Marshal(t.InputSchema())
+		_ = s.m.pg.SeedTool(t.Name(), t.Description(), schema, researchAgents)
+	}
 	// task-op + platform tools default-bind to the built-in Auto agent (它天生用来
 	// 操作平台)。SeedTool 首插入生效;老库已 seed 的行由 seedAutoDefaultBindings 补绑。
 	autoAgents, _ := json.Marshal([]string{"auto"})
@@ -394,6 +417,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedPlannerDefaultBindings()
 	s.seedAutoReportFindingBinding()
 	s.seedMainagentReportFindingBinding()
+	s.bindPruneAssetsTool() // 新增 prune_assets（资产减法）→ 绑到 planner/worker/mainagent
 	s.reseedAgentPrompt("mainagent", "prompt_exposure_findings_mainagent_v1", "记录暴露/信息泄露类发现 + 梳理时把已证实暴露落库")
 	s.reseedAgentPrompt("worker", "prompt_exposure_findings_worker_v1", "暴露/信息泄露类也记为发现")
 	s.reseedAgentPrompt("pentest", "prompt_exposure_findings_pentest_v1", "暴露/信息泄露类也记为发现")
@@ -402,6 +426,17 @@ func (s *Server) seedOrchestrationTools() {
 	s.reseedAgentPrompt("worker", "prompt_negfact_threshold_v1", "否定结论证据门槛：穷尽手段前一律标 inferred，别用轻率 observed 焊死方向")
 	// 就地记录复现过程：确认漏洞时在 report_finding 填结构化 reproduction（入口/前置/有序真实步骤/来源）。
 	s.reseedAgentPrompt("worker", "prompt_reproduction_recipe_v1", "report_finding 填结构化复现过程(就地记录,请求逐字真实)")
+	// 侦察类意图先加载 src-recon 技能，并把跨任务结论落进空间（线索/半条链）：
+	// 否则任务只会往资产图灌资产，空间维度里既没有线索也没有半条链。
+	s.reseedAgentPrompt("worker", "prompt_recon_skill_and_space_v1", "侦察类意图先加载 src-recon 技能；结论按线索/半条链写进空间")
+	// 实测：worker 加载了技能却仍用 Bash 手搓、且大量意图 "写回 事实0 资产0 漏洞0" 静默结束。
+	// 这里把三件事写成硬约束：优先 recon_* 工具、每轮必须落账、无产出也要显式记「无新增」。
+	// 工具绑定重播：BuiltinToolSeeds 只在建库时 seed 一次（ON CONFLICT DO NOTHING），
+	// 老库不会自动获得"某工具新绑到某 agent"。实测任务 5 卡死的工具层根因就是
+	// list_assets 没绑 planner——提示词让它查未测 P0，它却报 unknown tool。
+	s.bindToolToAgentOnce("list_assets", "planner", "bind_list_assets_to_planner_v1")
+	s.bindToolToAgentOnce("coverage_progress", "planner", "bind_coverage_progress_to_planner_v1")
+	s.reseedAgentPrompt("worker", "prompt_recon_tools_and_accounting_v1", "侦察类意图优先用 recon_* 工具(Bash 仅兜底)；每轮必须落账，无产出也要显式记无新增")
 	s.reseedAgentPrompt("pentest", "prompt_reproduction_recipe_pentest_v1", "report_finding 填结构化复现过程")
 	s.reseedAgentPrompt("mainagent", "prompt_reproduction_recipe_mainagent_v1", "report_finding 填结构化复现过程")
 	s.bumpWorkerRunSecondsTo1200() // worker 单轮墙钟 600→1200s（仅未被自定义的默认值；参考 AntiFox 0.3.3）
@@ -511,11 +546,37 @@ func (s *Server) bumpWorkerRunSecondsTo1200() {
 	_ = s.m.pg.SetSetting(flag, "true")
 }
 
-// reseedAgentPrompt force-updates ONE agent's DB prompt to the current code default
-// ONCE (guarded by a settings flag). DB prompt overrides the code default, so a code
-// change alone won't reach existing DBs — this bumps it. Use a FRESH flag whenever the
-// code default changes again. Runs before any user edit; won't clobber later user edits
-// (the flag is set on first apply).
+// bindPruneAssetsTool 把新增的 prune_assets 工具绑到 planner/worker/mainagent ONCE。
+//
+// 为什么需要它：内置工具用 SeedTool 首次插入，老库里没有这一行；
+// 而工具要在模型侧可见，除代码层带出外还要 DB tools 表里有绑定（ToolResolve 会按绑定过滤）。
+// 只加绑定，不动用户在工具页改过的描述。
+func (s *Server) bindPruneAssetsTool() {
+	const flag = "tool_bind_prune_assets_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	if err := s.m.pg.AddAgentToToolBinding("planner", []string{"prune_assets"}); err != nil {
+		log.Printf("[tools] 绑定 prune_assets→planner 失败: %v", err)
+		return
+	}
+	for _, key := range []string{"worker", "mainagent"} {
+		if err := s.m.pg.AddAgentToToolBinding(key, []string{"prune_assets"}); err != nil {
+			log.Printf("[tools] 绑定 prune_assets→%s 失败: %v", key, err)
+		}
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+	log.Printf("[tools] 已把 prune_assets 绑定到 planner/worker/mainagent")
+}
+
+// reseedAgentPrompt updates ONE agent's DB prompt to the current code default ONCE
+// (guarded by a settings flag). DB prompt overrides the code default, so a code
+// change alone won't reach existing DBs — this bumps it. Use a FRESH flag whenever
+// the code default changes again.
+//
+// 保护用户自定义：只有当前版本来源是 seed（代码播种/重置）时才覆盖；
+// 用户在界面上改过（origin=user）的版本一律保留，只记一条日志。
+// 历史实现无条件覆盖，出现过"升级一次、手改的提示词被吃掉"的事故。
 func (s *Server) reseedAgentPrompt(key, flag, note string) {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
@@ -532,6 +593,12 @@ func (s *Server) reseedAgentPrompt(key, flag, note string) {
 	// cosmetic duplicate in the version history. Skip the write when already current.
 	if cur, _ := s.m.pg.CurrentPrompt(a.ID); cur == tmpl {
 		_ = s.m.pg.SetSetting(flag, "true")
+		return
+	}
+	if origin, _ := s.m.pg.CurrentPromptOrigin(a.ID); origin == "user" {
+		// 用户改过：不覆盖，也不置 flag —— 留给后台"有更新可对比"的提示，
+		// 用户点了「恢复为内置默认」才会用上新版本。
+		log.Printf("[%s] 提示词已被用户修改，跳过本次自动更新（%s）", key, note)
 		return
 	}
 	if _, err := s.m.pg.SavePrompt(a.ID, tmpl, "系统更新："+note, "system"); err != nil {
@@ -586,4 +653,18 @@ func (s *Server) seedAutoDefaultBindings() {
 		return
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
+}
+
+// bindToolToAgentOnce 把某工具幂等追加到某 agent 的绑定（agents jsonb 数组）。
+// 用 setting 标记防重播；工具不存在时静默跳过（老库可能尚无该工具）。
+func (s *Server) bindToolToAgentOnce(toolKey, agentKey, flag string) {
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	if err := s.m.pg.AddAgentToToolBinding(agentKey, []string{toolKey}); err != nil {
+		log.Printf("[tools] 绑定 %s→%s 失败: %v", toolKey, agentKey, err)
+		return
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+	log.Printf("[tools] 已绑定 %s → %s", toolKey, agentKey)
 }

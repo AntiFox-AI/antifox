@@ -35,7 +35,10 @@ func DSN() (dsn, source string, err error) {
 
 // DB wraps the shared *sql.DB. PG handles its own connection pool + concurrency
 // (MVCC), so unlike the old SQLite store there is no process-wide write mutex.
-type DB struct{ *sql.DB }
+type DB struct {
+	*sql.DB
+	spaceID int64
+}
 
 // ensureDatabase connects to the postgres system database and creates the target
 // database if it does not exist. dsn must be a postgres:// URL.
@@ -102,7 +105,23 @@ func Open(dsn string) (*DB, error) {
 		sqlDB.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
-	d := &DB{sqlDB}
+	d := &DB{DB: sqlDB}
+	if err := d.InitSpaceSchema(); err != nil {
+		sqlDB.Exec(`SELECT pg_advisory_unlock(7337741001)`)
+		sqlDB.Close()
+		return nil, err
+	}
+	if err := d.InitAssetSpacesSchema(); err != nil {
+		sqlDB.Exec(`SELECT pg_advisory_unlock(7337741001)`)
+		sqlDB.Close()
+		return nil, err
+	}
+	// 资产订阅表引用 spaces 与 assets，必须在空间与资产空间迁移之后创建。
+	if err := d.InitAssetSubscriptionSchema(); err != nil {
+		sqlDB.Exec(`SELECT pg_advisory_unlock(7337741001)`)
+		sqlDB.Close()
+		return nil, err
+	}
 	if err := d.seedBuiltins(); err != nil {
 		sqlDB.Exec(`SELECT pg_advisory_unlock(7337741001)`) //nolint:errcheck
 		sqlDB.Close()
@@ -302,8 +321,9 @@ var builtinSkillVisibility = map[string][]string{
 	"ssrf-testing":                {"worker", "auto", "pentest"},
 	"vulnerability-assessment":    {"worker", "auto", "pentest"},
 	"xpath-injection-testing":     {"worker", "auto", "pentest"},
-	"xss-testing":                 {"worker", "auto", "pentest"},
-	"xxe-testing":                 {"worker", "auto", "pentest"},
+	// xss-testing 已下线（用户换成静态审计技能 xss-audit，见 data/skills）；
+	// 这里不再默认绑定，否则每次启动都会把用户删掉的绑定重新插回来。
+	"xxe-testing": {"worker", "auto", "pentest"},
 }
 
 // seedBuiltinSkillVisibility binds the shipped built-in skills to their default
@@ -493,30 +513,30 @@ func (d *DB) seedDefaultInterceptRules() error {
 		//   2. Python HTTP 客户端 .delete() 方法
 		//   3. JS/通用脚本里的 method: 'DELETE' / method="DELETE"
 		{
-			name:    "[内置] curl / wget 发送 DELETE 请求",
-			target:  "tool_input",
-			typ:     "regex",
-			pattern: `(?i)\bcurl\b[^|\n&;"]{0,300}(?:-X\s*DELETE|--request\s+DELETE|-XDELETE)|\bwget\b[^|\n&;"]{0,300}--method[=\s]+DELETE`,
-			action:  "deny",
-			message: "禁止通过 curl/wget 发送 HTTP DELETE 请求，可能删除目标系统数据",
+			name:     "[内置] curl / wget 发送 DELETE 请求",
+			target:   "tool_input",
+			typ:      "regex",
+			pattern:  `(?i)\bcurl\b[^|\n&;"]{0,300}(?:-X\s*DELETE|--request\s+DELETE|-XDELETE)|\bwget\b[^|\n&;"]{0,300}--method[=\s]+DELETE`,
+			action:   "deny",
+			message:  "禁止通过 curl/wget 发送 HTTP DELETE 请求，可能删除目标系统数据",
 			priority: 80,
 		},
 		{
-			name:    "[内置] Python HTTP 客户端 DELETE（requests/httpx/aiohttp）",
-			target:  "tool_input",
-			typ:     "regex",
-			pattern: `(?i)\b(?:requests|httpx|aiohttp|urllib\.request)\.delete\s*\(|session\.delete\s*\(|client\.delete\s*\(`,
-			action:  "deny",
-			message: "禁止使用 Python HTTP 客户端发送 DELETE 请求",
+			name:     "[内置] Python HTTP 客户端 DELETE（requests/httpx/aiohttp）",
+			target:   "tool_input",
+			typ:      "regex",
+			pattern:  `(?i)\b(?:requests|httpx|aiohttp|urllib\.request)\.delete\s*\(|session\.delete\s*\(|client\.delete\s*\(`,
+			action:   "deny",
+			message:  "禁止使用 Python HTTP 客户端发送 DELETE 请求",
 			priority: 80,
 		},
 		{
-			name:    "[内置] 脚本中声明 HTTP DELETE 方法（JS/通用）",
-			target:  "tool_input",
-			typ:     "regex",
-			pattern: `(?i)axios\.delete\s*\(|method\s*[:=]\s*['"]DELETE['"]`,
-			action:  "deny",
-			message: "禁止在脚本中声明并发送 HTTP DELETE 请求",
+			name:     "[内置] 脚本中声明 HTTP DELETE 方法（JS/通用）",
+			target:   "tool_input",
+			typ:      "regex",
+			pattern:  `(?i)axios\.delete\s*\(|method\s*[:=]\s*['"]DELETE['"]`,
+			action:   "deny",
+			message:  "禁止在脚本中声明并发送 HTTP DELETE 请求",
 			priority: 80,
 		},
 		{

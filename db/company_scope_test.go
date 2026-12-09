@@ -44,22 +44,14 @@ func TestParseScopeLine(t *testing.T) {
 // backfill of a pre-existing asset, CIDR + domain-suffix matching, and that
 // out-of-scope assets stay unattributed.
 func TestCompanyScopeAttribution(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
-	}
+	d := openIsolatedTestDB(t)
 	as := d.Assets()
 	cs := d.Companies()
 
 	var startMax int64
 	if err := d.QueryRow(`SELECT COALESCE(MAX(id),0) FROM assets`).Scan(&startMax); err != nil {
-		d.Close()
 		t.Fatalf("startMax: %v", err)
 	}
-	t.Cleanup(func() {
-		_, _ = d.Exec(`DELETE FROM assets WHERE id > $1`, startMax)
-		d.Close()
-	})
 
 	uniq := startMax + 1
 	root := fmt.Sprintf("scopetest%d.com", uniq)

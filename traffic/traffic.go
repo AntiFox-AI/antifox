@@ -67,12 +67,29 @@ const bodyFTSSchema = `CREATE VIRTUAL TABLE IF NOT EXISTS bodies USING fts5(req,
 
 // Traffic runs the recording proxy and owns the file tree + index.
 type Traffic struct {
-	dir   string
-	addr  string
-	db    *sql.DB
-	wmu   sync.Mutex
-	seq   atomic.Int64
-	proxy *mproxy.Proxy
+	captureMu   sync.RWMutex
+	deleted     atomic.Bool
+	connMu      sync.Mutex
+	conns       map[net.Conn]struct{}
+	connsClosed bool
+	// Each research space owns its index, blobs, CA and listener.
+	root      *Traffic
+	spaceID   int64
+	scopeMu   sync.Mutex
+	children  map[int64]*Traffic
+	closed    bool
+	closeOnce sync.Once
+	closeErr  error
+	startOnce sync.Once
+	startDone chan struct{}
+	startErr  error
+	ready     chan struct{}
+	dir       string
+	addr      string
+	db        *sql.DB
+	wmu       sync.Mutex
+	seq       atomic.Int64
+	proxy     *mproxy.Proxy
 	// upstream is the global egress proxy every captured target request is forwarded
 	// through (hide source IP / jump box). nil = dial targets directly. Hot-swappable
 	// at runtime via SetUpstream, so the global-proxy toggle / per-task choice take
@@ -106,7 +123,7 @@ func Open(dir, addr string) (*Traffic, error) {
 		db.Close()
 		return nil, err
 	}
-	t := &Traffic{dir: dir, addr: addr, db: db}
+	t := &Traffic{dir: dir, addr: addr, db: db, spaceID: 1, startDone: make(chan struct{}), ready: make(chan struct{}, 1)}
 	// Trigram body index (guarded): powers full-text 正文搜索 + step↔exchange
 	// correlation. If FTS5 is unavailable we degrade to metadata-only search rather
 	// than refusing to open the store.
@@ -168,7 +185,7 @@ func (t *Traffic) ProxyAddr() string {
 func (t *Traffic) SetUpstream(raw string) error {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		t.upstream.Store(nil)
+		t.applyUpstream(nil)
 		return nil
 	}
 	u, err := url.Parse(raw)
@@ -180,7 +197,7 @@ func (t *Traffic) SetUpstream(raw string) error {
 	default:
 		return fmt.Errorf("unsupported proxy scheme %q (use http, https or socks5)", u.Scheme)
 	}
-	t.upstream.Store(u)
+	t.applyUpstream(u)
 	return nil
 }
 
@@ -199,13 +216,57 @@ func (t *Traffic) CACertPath() string {
 }
 
 // Start runs the proxy (blocking); run in a goroutine.
-func (t *Traffic) Start() error { return t.proxy.Start() }
+func (t *Traffic) Start() error {
+	t.scopeMu.Lock()
+	if t.closed {
+		t.scopeMu.Unlock()
+		return fmt.Errorf("traffic store is closed")
+	}
+	t.startOnce.Do(func() { go func() { t.startErr = t.proxy.Start(); close(t.startDone) }() })
+	t.scopeMu.Unlock()
+	<-t.startDone
+	return t.startErr
+}
 
 func (t *Traffic) Close() error {
-	// 优雅关闭时显式 checkpoint WAL 落盘：WAL 对崩溃本就持久(下次打开重放)，但显式合并
-	// 可避免 WAL 无界增长，并保证主库文件始终是全量最新——外部备份/工具无需依赖重放即可读全。
-	_, _ = t.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
-	return t.db.Close()
+	t.closeOnce.Do(func() {
+		t.scopeMu.Lock()
+		t.closed = true
+		children := make([]*Traffic, 0, len(t.children))
+		for _, child := range t.children {
+			children = append(children, child)
+		}
+		t.scopeMu.Unlock()
+		for _, child := range children {
+			if err := child.Close(); err != nil && t.closeErr == nil {
+				t.closeErr = err
+			}
+		}
+		if t.proxy != nil {
+			if err := t.proxy.Close(); err != nil && t.closeErr == nil {
+				t.closeErr = err
+			}
+		}
+
+		// http.Server.Close omits hijacked CONNECT streams. Close the actual client
+		// connections too so no background tunnel can keep using a closed space.
+		t.connMu.Lock()
+		t.connsClosed = true
+		conns := make([]net.Conn, 0, len(t.conns))
+		for conn := range t.conns {
+			conns = append(conns, conn)
+		}
+		t.connMu.Unlock()
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+		// Persist the complete index before closing its connection pool.
+		_, _ = t.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+		if err := t.db.Close(); err != nil && t.closeErr == nil {
+			t.closeErr = err
+		}
+	})
+	return t.closeErr
 }
 func (t *Traffic) DB() *sql.DB { return t.db }
 
@@ -213,6 +274,30 @@ func (t *Traffic) DB() *sql.DB { return t.db }
 type sink struct {
 	mproxy.BaseAddon
 	t *Traffic
+}
+
+func (s *sink) ClientConnected(client *mproxy.ClientConn) {
+	s.t.connMu.Lock()
+	if s.t.connsClosed {
+		s.t.connMu.Unlock()
+		_ = client.Conn.Close()
+		return
+	}
+	if s.t.conns == nil {
+		s.t.conns = make(map[net.Conn]struct{})
+	}
+	s.t.conns[client.Conn] = struct{}{}
+	s.t.connMu.Unlock()
+	select {
+	case s.t.ready <- struct{}{}:
+	default:
+	}
+}
+
+func (s *sink) ClientDisconnected(client *mproxy.ClientConn) {
+	s.t.connMu.Lock()
+	delete(s.t.conns, client.Conn)
+	s.t.connMu.Unlock()
 }
 
 func (s *sink) Response(f *mproxy.Flow) {
@@ -257,6 +342,11 @@ func proxyCausedErr(err error) bool {
 }
 
 func (t *Traffic) record(f *mproxy.Flow) {
+	t.captureMu.RLock()
+	defer t.captureMu.RUnlock()
+	if t.deleted.Load() {
+		return
+	}
 	host := f.Request.URL.Hostname()
 	method := f.Request.Method
 	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
@@ -323,6 +413,10 @@ func (t *Traffic) indexBody(id, req, resp string) {
 		return
 	}
 	t.wmu.Lock()
+	if t.deleted.Load() {
+		t.wmu.Unlock()
+		return
+	}
 	_, _ = t.db.Exec(`INSERT INTO bodies(id, req, resp) VALUES(?,?,?)`, id, req, resp)
 	t.wmu.Unlock()
 }

@@ -3,11 +3,7 @@ package db
 import "testing"
 
 func TestExplorationFlow(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
-	}
-	defer d.Close()
+	d := openIsolatedTestDB(t)
 
 	expID, err := d.CreateExploration("test", "拿下测试目标")
 	if err != nil {

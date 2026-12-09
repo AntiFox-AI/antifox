@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"antifox/db"
 	"antifox/report"
 )
 
@@ -73,19 +74,26 @@ func (s *Server) evidenceDir(nodeID int64) string {
 }
 
 // evidenceURL 构造前端取图 URL。
-func evidenceURL(nodeID int64, filename string) string {
-	return fmt.Sprintf("/api/findings/%d/evidence/%s", nodeID, filename)
+func evidenceURL(nodeID int64, filename string, spaceIDs ...int64) string {
+	url := fmt.Sprintf("/api/findings/%d/evidence/%s", nodeID, filename)
+	if len(spaceIDs) > 0 && spaceIDs[0] > 0 {
+		url += "?space_id=" + strconv.FormatInt(spaceIDs[0], 10)
+	}
+	return url
 }
 
 // POST /api/findings/{id}/evidence — multipart "file" + 可选 caption / step_index。
 func (s *Server) uploadFindingEvidence(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
 	nodeID, ok := pathInt(r, "id")
 	if !ok {
 		writeErr(w, 400, "无效的漏洞 id")
+		return
+	}
+	if !s.requireFindingInSpace(w, r, nodeID) {
 		return
 	}
 	if err := r.ParseMultipartForm(16 << 20); err != nil { // 16 MB
@@ -127,7 +135,7 @@ func (s *Server) uploadFindingEvidence(w http.ResponseWriter, r *http.Request) {
 	stepIndex, _ := strconv.Atoi(r.FormValue("step_index"))
 	if caption == "" {
 		// 图注自动填充：没手填就用 agent 就地记录的该步复现文案派生一句（可编辑、无额外 LLM 调用）。
-		caption = s.deriveEvidenceCaption(nodeID, stepIndex)
+		caption = s.deriveEvidenceCaption(pg, nodeID, stepIndex)
 	}
 	ev, err := pg.CreateFindingEvidence(nodeID, name, caption, stepIndex)
 	if err != nil {
@@ -135,17 +143,17 @@ func (s *Server) uploadFindingEvidence(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "保存失败: "+err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"evidence": ev, "url": evidenceURL(nodeID, name)})
+	writeJSON(w, 200, map[string]any{"evidence": ev, "url": evidenceURL(nodeID, name, pg.SpaceID())})
 }
 
 // deriveEvidenceCaption builds a default figure caption for an evidence shot from the
 // agent-written reproduction step it belongs to（步骤N：该步证明了什么）——图注即由 agent
 // 已记录的复现文案自动生成，不额外调 LLM，仍可人工编辑。step 0（概览）或该漏洞无此步时返回 ""。
-func (s *Server) deriveEvidenceCaption(nodeID int64, stepIndex int) string {
-	if stepIndex <= 0 || s.m == nil || s.m.pg == nil {
+func (s *Server) deriveEvidenceCaption(pg *db.DB, nodeID int64, stepIndex int) string {
+	if stepIndex <= 0 || pg == nil {
 		return ""
 	}
-	f, err := s.m.pg.GetFindingByNodeID(nodeID)
+	f, err := pg.GetFindingByNodeID(nodeID)
 	if err != nil || f == nil || len(f.Reproduction) == 0 {
 		return ""
 	}
@@ -167,13 +175,16 @@ func (s *Server) deriveEvidenceCaption(nodeID int64, stepIndex int) string {
 
 // GET /api/findings/{id}/evidence — 列出某漏洞全部证据（带取图 url）。
 func (s *Server) listFindingEvidence(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
 	nodeID, ok := pathInt(r, "id")
 	if !ok {
 		writeErr(w, 400, "无效的漏洞 id")
+		return
+	}
+	if !s.requireFindingInSpace(w, r, nodeID) {
 		return
 	}
 	list, err := pg.ListFindingEvidence(nodeID)
@@ -183,20 +194,29 @@ func (s *Server) listFindingEvidence(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, 0, len(list))
 	for _, e := range list {
-		out = append(out, map[string]any{"evidence": e, "url": evidenceURL(e.NodeID, e.Filename)})
+		out = append(out, map[string]any{"evidence": e, "url": evidenceURL(e.NodeID, e.Filename, pg.SpaceID())})
 	}
 	writeJSON(w, 200, map[string]any{"items": out})
 }
 
 // PATCH /api/findings/{id}/evidence/{eid} — 改图注 / 对应步骤 / 排序。
 func (s *Server) updateFindingEvidence(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
+		return
+	}
+	nodeID, valid := pathInt(r, "id")
+	if !valid || !s.requireFindingInSpace(w, r, nodeID) {
 		return
 	}
 	eid, ok := pathInt(r, "eid")
 	if !ok {
 		writeErr(w, 400, "无效的证据 id")
+		return
+	}
+	owned, err := pg.GetFindingEvidence(eid)
+	if err != nil || owned == nil || owned.NodeID != nodeID {
+		writeErr(w, 404, "证据不存在")
 		return
 	}
 	var req struct {
@@ -217,13 +237,22 @@ func (s *Server) updateFindingEvidence(w http.ResponseWriter, r *http.Request) {
 
 // DELETE /api/findings/{id}/evidence/{eid} — 删记录 + 盘文件。
 func (s *Server) deleteFindingEvidence(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
+		return
+	}
+	nodeID, valid := pathInt(r, "id")
+	if !valid || !s.requireFindingInSpace(w, r, nodeID) {
 		return
 	}
 	eid, ok := pathInt(r, "eid")
 	if !ok {
 		writeErr(w, 400, "无效的证据 id")
+		return
+	}
+	owned, err := pg.GetFindingEvidence(eid)
+	if err != nil || owned == nil || owned.NodeID != nodeID {
+		writeErr(w, 404, "证据不存在")
 		return
 	}
 	ev, err := pg.GetFindingEvidence(eid)
@@ -244,6 +273,9 @@ func (s *Server) serveFindingEvidence(w http.ResponseWriter, r *http.Request) {
 	nodeID, ok := pathInt(r, "id")
 	if !ok {
 		writeErr(w, 400, "无效的漏洞 id")
+		return
+	}
+	if !s.requireFindingInSpace(w, r, nodeID) {
 		return
 	}
 	file := filepath.Base(r.PathValue("file"))

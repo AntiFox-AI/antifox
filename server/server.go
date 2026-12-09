@@ -17,12 +17,12 @@ import (
 	"sync"
 	"time"
 
+	"antifox/agent"
+	"antifox/db"
 	"antifox/engine/llm"
 	"antifox/engine/memory"
 	actool "antifox/engine/tool"
 	"antifox/engine/transcript"
-	"antifox/agent"
-	"antifox/db"
 	"antifox/llmpool"
 	"antifox/report"
 	"antifox/traffic"
@@ -45,6 +45,10 @@ type Server struct {
 	// are regenerable so a restart simply drops job state). Guarded by reportMu.
 	reportMu   sync.Mutex
 	reportJobs map[string]*reportJob
+
+	// xscan 是 XSS 基线扫描的独立执行器：完全由看板触发、不经过大模型。
+	// 作业状态是本进程内的（进度以 assets.xss_scanned_at 为真相），重启只丢日志。
+	xscan *XScanManager
 
 	// enrichJobs tracks async per-finding AI enrichment (「AI 分析」), keyed by
 	// exploration node id. Enrichment can be a multi-minute LLM generation for stored
@@ -107,6 +111,10 @@ type Server struct {
 	// pool. Outlives any single Pool instance so rebuilding the pool never forgets which
 	// backends are broken; mirrors cooling-off windows to PG so they survive a restart.
 	llmHealth *llmpool.Registry
+
+	// subscriptions is the periodic asset-subscription runner. It claims due rows
+	// atomically in PostgreSQL, so several instances never double-run a subscription.
+	subscriptions *assetSubscriptionRunner
 }
 
 // profBundle is a planner/worker pair built from one LLM profile.
@@ -119,6 +127,7 @@ type profBundle struct {
 // taskID + mergeable let the drainer coalesce several event triggers (finding/goal)
 // from the SAME task into one conversation before it starts (interval fires don't merge).
 type triggeredRun struct {
+	spaceID   int64
 	agentKey  string
 	title     string
 	message   string
@@ -127,6 +136,7 @@ type triggeredRun struct {
 }
 
 func New(ctx context.Context, m *Manager, skillDir string, dataDir string) *Server {
+	agent.SetSpaceProxyResolver(func(ctx context.Context) (string, string, error) { return m.ProxyForSpace(agent.SpaceFromContext(ctx)) })
 	key, err := loadOrCreateJWTKey(dataDir)
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
@@ -135,6 +145,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string) *Serv
 		chatCancel: map[string]context.CancelFunc{}, chatLock: map[string]*sync.Mutex{}, triggerQ: map[string][]triggeredRun{}, triggerRun: map[string]bool{},
 		profAgents: map[int64]*profBundle{}, profChatAgents: map[int64]*agent.ChatAgent{}, reportJobs: map[string]*reportJob{},
 		enrichJobs: map[int64]*enrichJob{}, provCache: map[int64]llm.Provider{}}
+	s.xscan = newXScanManager(s)
 	s.loginLimiter = newLoginLimiter()
 	s.llmHealth = newLLMHealthRegistry(m.pg) // process-wide LLM circuit breaker (restores cooling windows)
 	// 多用户 RBAC：首启迁移旧单用户密码为内置 admin + 播种角色/权限（幂等）。
@@ -202,11 +213,14 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string) *Serv
 		}
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
 		domainReg := buildDomainReg(m.Assets())
-		wireTools(m.pg, domainReg)                      // 内置工具表：按 agent 过滤 + 覆盖描述/schema + 注入默认值
-		seedPrompts(m.pg)                               // 内置 agent 默认提示词正文播种进 agent_prompts(仅空时)
-		s.seedOrchestrationTools()                      // P2 跨任务编排工具 seed 进 tools 表(可按 agent 绑定)
-		s.seedPythonInterpreter()                       // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
-		go newScheduler(s).Run(s.ctx)                   // P3 触发器调度(定时/finding/目标事件),仅自定义 agent
+		wireTools(m.pg, domainReg)    // 内置工具表：按 agent 过滤 + 覆盖描述/schema + 注入默认值
+		seedPrompts(m.pg)             // 内置 agent 默认提示词正文播种进 agent_prompts(仅空时)
+		s.seedOrchestrationTools()    // P2 跨任务编排工具 seed 进 tools 表(可按 agent 绑定)
+		s.seedPythonInterpreter()     // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
+		go newScheduler(s).Run(s.ctx) // P3 触发器调度(定时/finding/目标事件),仅自定义 agent
+		// 资产订阅调度：按 next_run_at 原子认领到期订阅（多实例安全），自己取结果入库。
+		s.subscriptions = newAssetSubscriptionRunner(s)
+		go s.subscriptions.Run(s.ctx)
 		// Fill the tool cache for any enabled MCP that has none yet (notably the
 		// seeded browser MCP on first run). Async so it never blocks startup.
 		go s.discoverEmptyMCPsOnStartup()
@@ -230,7 +244,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string) *Serv
 	}
 	// reload tasks persisted on disk so the task list survives a restart, and
 	// restore persisted paused state (so a task paused before restart stays paused).
-	for _, t := range m.LoadExisting() {
+	// 只加载一次：LoadExisting 会把任务放进 manager map，第二次调用会因"已存在"
+	// 全部跳过而返回空数组——重启恢复循环拿到的就是空列表，任务静默不启动。
+	loadedTasks := m.LoadExisting()
+	for _, t := range loadedTasks {
 		// clear stale 'running' intents from a prior crash/restart (no live worker
 		// owns them) so they re-claim instead of spinning forever in the UI.
 		if n, _ := t.Store.ResetRunningIntents(); n > 0 {
@@ -245,10 +262,23 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string) *Serv
 			s.engine.startDeadlineCoordinator(ctx, t)
 		}
 	}
-	// resume the active task's engine; other tasks resume when opened (setActive).
-	// (a restored-paused task's loops still start but idle until resumed.)
-	if t := m.ActiveTask(); t != nil {
+	// 重启后恢复【所有】未终态、未暂停的任务，而不是只恢复"当前活动任务"。
+	//
+	// 实测事故：06:48 部署重启后只有 task 6 被拉起，task 5（腾讯 src p0 p1）
+	// 的 3 个意图永远停在 open——UI 上看起来像"空运行"，实际是 loop 根本没建。
+	// 多空间/多任务并行是常态，只恢复活动任务等于让其他任务静默停摆。
+	//
+	// 用户主动暂停的任务不自动恢复（尊重人工意图），等用户点继续。
+	restored := 0
+	for _, t := range loadedTasks {
+		if isTerminalStatus(t.Status) || t.Paused {
+			continue
+		}
 		s.engine.Run(ctx, t)
+		restored++
+	}
+	if restored > 0 {
+		log.Printf("[engine] 重启恢复：拉起 %d 个未终态任务", restored)
 	}
 	return s
 }
@@ -290,6 +320,11 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	cfg.ContextWindowK = p.ContextWindowK
 	cfg.ReasoningEffort = p.ReasoningEffort
 	cfg.SessionHeaderKey = p.SessionHeaderKey
+	cfg.ThinkingType = p.ThinkingType
+	cfg.NonStreaming = !p.Streaming
+	cfg.MaxTokens = p.MaxTokens
+	cfg.MaxTokensField = p.MaxTokensField
+	cfg.CustomHeaders = p.CustomHeaders
 	if cfg.APIKey == "" {
 		return cfg, false
 	}
@@ -298,10 +333,7 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 
 // saveLLMConfig persists the LLM config as the active "default" profile in PG.
 func (s *Server) saveLLMConfig(cfg agent.Config) {
-	format := cfg.Provider()
-	if format != "anthropic" {
-		format = "openai"
-	}
+	format := cfg.Provider() // anthropic / openai / openai-responses
 	var id int64
 	if profs, _ := s.m.pg.ListProfiles(); profs != nil {
 		for _, p := range profs {
@@ -315,7 +347,8 @@ func (s *Server) saveLLMConfig(cfg agent.Config) {
 		ID: id, Name: "default", Format: format, Model: cfg.Model, BaseURL: cfg.BaseURL, Proxy: cfg.Proxy,
 		APIKey: cfg.APIKey, RatePerSecond: cfg.RatePerSecond, RatePerMinute: cfg.RatePerMinute,
 		ContextWindowK: cfg.ContextWindowK, ReasoningEffort: cfg.ReasoningEffort, IsDefault: true,
-		SessionHeaderKey: cfg.SessionHeaderKey,
+		SessionHeaderKey: cfg.SessionHeaderKey, ThinkingType: cfg.ThinkingType, Streaming: !cfg.NonStreaming,
+		MaxTokens: cfg.MaxTokens, MaxTokensField: cfg.MaxTokensField, CustomHeaders: cfg.CustomHeaders,
 	})
 	if err == nil {
 		_ = s.m.pg.SetActiveProfile(newID)
@@ -391,6 +424,9 @@ func (s *Server) buildPlannerWorker(prov llm.Provider, cfg agent.Config) (*agent
 	pl.SetSteerWork(s.engine.SteerWork)             // planner steer_work → inject mid-run course-correction
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert()) // WebFetch through the recording proxy
 	pl.SetWebSearch(s.webSearchFor("planner"))
+	// 生成参数（ARTEX 语义）：输出上限 + 流式开关，per-role 配置各用各的。
+	wk.SetGeneration(wkCfg.MaxTokens, wkCfg.NonStreaming)
+	pl.SetGeneration(plCfg.MaxTokens, plCfg.NonStreaming)
 	return pl, wk
 }
 
@@ -420,9 +456,11 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	s.mainAgent = agent.NewMainAgent(maProv, maCfg.Model, s.m.dir, tx, maCfg.CompactionWindow(), s.agentMaxTurns("mainagent"))
 	s.mainAgent.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert()) // WebFetch through the recording proxy
 	s.mainAgent.SetWebSearch(s.webSearchFor("mainagent"))
+	s.mainAgent.SetGeneration(maCfg.MaxTokens, maCfg.NonStreaming)
 	// chat agent serves MANY custom agents by key → it holds the GLOBAL opts
 	// (backend/key) and gates Enabled per-conversation-agent at Chat time. 对话始终用激活配置。
 	s.chatAgent = agent.NewChatAgent(prov, cfg.Model, s.m.dir, tx, win) // chat page runner
+	s.chatAgent.SetGeneration(cfg.MaxTokens, cfg.NonStreaming)
 	s.chatAgent.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	s.chatAgent.SetWebSearch(s.m.WebSearchOpts())
 	s.chatAgent.SetGuard(s.chatGuard())
@@ -449,6 +487,12 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	cfg.ContextWindowK = p.ContextWindowK
 	cfg.ReasoningEffort = p.ReasoningEffort
 	cfg.SessionHeaderKey = p.SessionHeaderKey
+	// 沿用 ARTEX 的生成参数：思考开关独立于强度、流式开关、输出上限与字段名。
+	cfg.ThinkingType = p.ThinkingType
+	cfg.NonStreaming = !p.Streaming
+	cfg.MaxTokens = p.MaxTokens
+	cfg.MaxTokensField = p.MaxTokensField
+	cfg.CustomHeaders = p.CustomHeaders
 	if cfg.APIKey == "" {
 		return cfg, false
 	}
@@ -500,6 +544,7 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
 	win := cfg.CompactionWindow()
 	ca := agent.NewChatAgent(prov, cfg.Model, s.m.dir, tx, win)
+	ca.SetGeneration(cfg.MaxTokens, cfg.NonStreaming)
 	ca.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	ca.SetWebSearch(s.m.WebSearchOpts())
 	ca.SetGuard(s.chatGuard())
@@ -557,6 +602,7 @@ func (s *Server) chatAgentRef() *agent.ChatAgent {
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	s.registerSpaceRoutes(mux)
 
 	// Auth routes — exempt from JWT check (handled in requireAuth)
 	mux.HandleFunc("GET /api/auth/status", s.authStatus)
@@ -602,12 +648,62 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm", s.getLLM)
 	mux.HandleFunc("POST /api/llm", s.setLLM)
 	mux.HandleFunc("POST /api/llm/test", s.testLLM)
+	mux.HandleFunc("POST /api/llm/models", s.probeLLMModels)
 
 	// asset system
 	mux.HandleFunc("GET /api/assets", s.listAssets)
 	mux.HandleFunc("GET /api/assets/counts", s.assetCounts)
+	// 导出 Excel：每类资产一张工作表，支持与列表页相同的过滤（dsl/company_id/task_id/type）
+	mux.HandleFunc("GET /api/assets/export", s.exportAssets)
 	mux.HandleFunc("POST /api/assets", s.insertAssets)
 	mux.HandleFunc("DELETE /api/assets", s.deleteAssets)
+	mux.HandleFunc("POST /api/assets/root-domains/preview", s.previewAssetDomainRemoval)
+	mux.HandleFunc("POST /api/assets/root-domains/remove", s.removeAssetRootDomains)
+	mux.HandleFunc("GET /api/assets/root-domain-exclusions", s.listRootDomainExclusions)
+	mux.HandleFunc("DELETE /api/assets/root-domain-exclusions", s.deleteRootDomainExclusions)
+
+	// 资产订阅：插件化周期采集 → 资产库 → 可选自动建任务。所有路由都绑定当前研究空间。
+	mux.HandleFunc("GET /api/asset-subscriptions", s.listAssetSubscriptions)
+	mux.HandleFunc("POST /api/asset-subscriptions", s.createAssetSubscription)
+	mux.HandleFunc("GET /api/asset-subscriptions/plugins", s.assetSubscriptionPluginsHandler)
+	mux.HandleFunc("POST /api/asset-subscriptions/preview", s.previewAssetSubscriptionHandler)
+	mux.HandleFunc("GET /api/asset-subscriptions/assets", s.listAllAssetSubscriptionAssets)
+	mux.HandleFunc("GET /api/asset-subscriptions/runs", s.listAllAssetSubscriptionRuns)
+	mux.HandleFunc("PATCH /api/asset-subscriptions/interval", s.batchAssetSubscriptionInterval)
+	mux.HandleFunc("PATCH /api/asset-subscriptions/task-goal", s.batchAssetSubscriptionTaskGoal)
+	mux.HandleFunc("PATCH /api/asset-subscriptions/task-timeout", s.batchAssetSubscriptionTaskTimeout)
+	mux.HandleFunc("GET /api/asset-subscriptions/{id}", s.getAssetSubscription)
+	mux.HandleFunc("PUT /api/asset-subscriptions/{id}", s.updateAssetSubscription)
+	mux.HandleFunc("DELETE /api/asset-subscriptions/{id}", s.deleteAssetSubscription)
+	mux.HandleFunc("POST /api/asset-subscriptions/{id}/run", s.runAssetSubscription)
+	mux.HandleFunc("GET /api/asset-subscriptions/{id}/assets", s.listAssetSubscriptionAssets)
+	mux.HandleFunc("GET /api/asset-subscriptions/{id}/runs", s.listAssetSubscriptionRuns)
+	mux.HandleFunc("POST /api/asset-subscriptions/{id}/tasks", s.createAssetSubscriptionTasks)
+
+	// XScan 模块：XSS 基线扫描的独立入口（工具驱动，不经过大模型）
+	mux.HandleFunc("GET /api/xscan/status", s.xscanStatus)
+	mux.HandleFunc("POST /api/xscan/start", s.xscanStart)
+	mux.HandleFunc("POST /api/xscan/stop", s.xscanStop)
+	// 重扫：清空该空间的 XSS 基线与候选后重新扫一遍（破坏性，需 confirm）
+	mux.HandleFunc("GET /api/xscan/reset/preview", s.xscanResetPreview)
+	mux.HandleFunc("POST /api/xscan/rescan", s.xscanRescan)
+	mux.HandleFunc("GET /api/xscan/hosts", s.xscanHosts)
+	// 候选验证：工具取证 + 大模型裁决（扫描仍是纯工具，这里才用模型）
+	mux.HandleFunc("GET /api/xscan/candidates", s.xscanCandidates)
+	// 纯工具判据登记：扫完自动跑 / 手动立即跑（都不调用大模型）
+	// 扫描器参数可视化配置（白名单 + 边界校验，只存覆盖值）
+	mux.HandleFunc("GET /api/xscan/config", s.xscanConfigGet)
+	mux.HandleFunc("POST /api/xscan/config", s.xscanConfigSet)
+	mux.HandleFunc("GET /api/xscan/auto", s.xscanAutoGet)
+	mux.HandleFunc("POST /api/xscan/auto", s.xscanAutoSet)
+	mux.HandleFunc("POST /api/xscan/auto/run", s.xscanAutoRun)
+	mux.HandleFunc("GET /api/xscan/auto/verify", s.xscanAutoVerifyGet)
+	mux.HandleFunc("POST /api/xscan/auto/verify", s.xscanAutoVerifySet)
+	mux.HandleFunc("POST /api/xscan/verify", s.xscanVerifyStart)
+	mux.HandleFunc("POST /api/xscan/verify/stop", s.xscanVerifyStop)
+	mux.HandleFunc("GET /api/xscan/verify/status", s.xscanVerifyStatus)
+	mux.HandleFunc("GET /api/xscan/verify/models", s.xscanVerifyModels)
+	mux.HandleFunc("POST /api/xscan/verify/models", s.xscanVerifySetModel)
 
 	// company system
 	mux.HandleFunc("GET /api/companies", s.listCompanies)
@@ -718,6 +814,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/triggers/{id}", s.pgUpdateTrigger)
 	mux.HandleFunc("DELETE /api/triggers/{id}", s.pgDeleteTrigger)
 	mux.HandleFunc("GET /api/agents/{key}/prompts", s.pgListPromptVersions)
+	mux.HandleFunc("POST /api/agents/{key}/prompts/{version}/restore", s.pgRestorePromptVersion)
 	mux.HandleFunc("GET /api/agents/{key}/variables", s.pgPromptVars)
 	mux.HandleFunc("POST /api/agents/{key}/prompt/preview", s.pgPreviewPrompt)
 	mux.HandleFunc("GET /api/agents/{key}/visibility", s.pgGetAgentVisibility)
@@ -795,7 +892,7 @@ func (s *Server) Handler() http.Handler {
 	// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend (public — auth is enforced client-side and on the API). With the
 	// no-embed build the webui handler just 404s (run `next dev` separately).
-	api := cors(s.requireAuth(mux))
+	api := cors(s.requireAuth(s.withResearchSpace(mux)))
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
 	root.Handle("/", s.webuiHandler())
@@ -815,12 +912,12 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{}
 	out["engine_mode"] = "idle"              // spec enum; overridden below when a task is active
 	out["llm_configured"] = s.engine.Ready() // is an LLM provider installed at all
-	if tr := s.m.Traffic(); tr != nil {
+	if tr := s.requestTraffic(r); tr != nil {
 		c, _ := tr.Count()
 		out["traffic"] = c
 		out["traffic_enabled"] = true
 	}
-	if counts, err := s.m.Assets().CountsByType(); err == nil {
+	if counts, err := s.spaceDB(r).Assets().CountsByType(); err == nil {
 		total := 0
 		for _, n := range counts {
 			total += n
@@ -832,7 +929,7 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	// resolve the task: explicit ?task=<id> binds to that task (so a detail view
 	// never silently follows a globally-changed active task); empty = active.
 	taskParam := r.URL.Query().Get("task")
-	t := s.m.ResolveTask(taskParam)
+	t := s.resolveTask(r, taskParam)
 	if t == nil {
 		if taskParam != "" && taskParam != "active" {
 			writeErr(w, 404, "task not found")
@@ -847,12 +944,8 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 
 	// per-task running state + heartbeat (distinct from "LLM configured").
 	intents, _ := t.Store.ListByKind(db.KindIntent, 100000)
-	inFlight := 0
-	for _, in := range intents {
-		if in.State == "running" {
-			inFlight++
-		}
-	}
+	openIntents, runningIntents := countIntentStates(intents)
+	inFlight := int(s.engine.inflightCount(t.ID))
 	goals, _ := t.Store.ListByKind(db.KindGoal, 10000)
 	goalsMet := 0
 	for _, g := range goals {
@@ -861,64 +954,117 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	last := s.engine.LastActivity(t.ID)
-	paused := s.engine.IsPaused(t.ID)
-	running := s.engine.Ready() && s.engine.Started(t.ID) && !paused
-	// stalled: running but no activity for a while and nothing in flight.
-	stalled := running && inFlight == 0 && last > 0 && time.Now().Unix()-last > 60
-
-	// engine_mode follows the spec enum (exploring|paused|stalled|idle).
-	switch {
-	case paused:
-		out["engine_mode"] = "paused"
-	case stalled:
-		out["engine_mode"] = "stalled"
-	case running:
-		out["engine_mode"] = "exploring"
-	default:
-		out["engine_mode"] = "idle"
-	}
+	paused := t.Paused || s.engine.IsPaused(t.ID)
+	state := deriveTaskListState(t.Status, paused, s.engine.ReadyFor(t) && s.engine.Started(t.ID), inFlight, openIntents, runningIntents, last, time.Now().Unix())
+	out["engine_mode"] = state.mode
+	stalled := state.stalled
 
 	out["active_task"] = map[string]any{
 		"id": t.ID, "description": t.Description, "goal": t.Goal,
-		"running":       running,
-		"paused":        paused,
-		"in_flight":     inFlight,
-		"last_activity": last,
-		"stalled":       stalled,
-		"goals_total":   len(goals),
-		"goals_met":     goalsMet,
+		"running":         state.status == "running",
+		"paused":          paused,
+		"engine_mode":     state.mode,
+		"open_intents":    openIntents,
+		"running_intents": runningIntents,
+		"in_flight":       inFlight,
+		"last_activity":   last,
+		"stalled":         stalled,
+		"goals_total":     len(goals),
+		"goals_met":       goalsMet,
 	}
 	writeJSON(w, 200, out)
 }
 
+type taskListState struct {
+	status  string
+	mode    string
+	stalled bool
+}
+
+// deriveTaskListState separates an alive scheduler loop from actual execution.
+// active executions win over the heartbeat age (a slow LLM call can legitimately
+// take several minutes); a stale heartbeat only means stalled if there is queued
+// work and no planner/worker is actually in flight.
+func countIntentStates(intents []*db.Node) (open, running int) {
+	for _, in := range intents {
+		if in == nil {
+			continue
+		}
+		switch in.State {
+		case "open":
+			open++
+		case "running":
+			running++
+		}
+	}
+	return open, running
+}
+
+func deriveTaskListState(persisted string, paused, loopsReady bool, inFlight, openIntents, runningIntents int, lastActivity, now int64) taskListState {
+	switch {
+	case isTerminalStatus(persisted):
+		return taskListState{status: persisted, mode: "idle"}
+	case paused:
+		return taskListState{status: "paused", mode: "paused"}
+	case inFlight > 0 || runningIntents > 0:
+		return taskListState{status: "running", mode: "exploring"}
+	case loopsReady && openIntents > 0 && lastActivity > 0 && now-lastActivity > int64((5*time.Minute).Seconds()):
+		return taskListState{status: "stalled", mode: "stalled", stalled: true}
+	default:
+		return taskListState{status: "created", mode: "idle"}
+	}
+}
+
+func taskIntentCounts(t *Task) (open, running int) {
+	if t == nil || t.Store == nil {
+		return 0, 0
+	}
+	intents, err := t.Store.ListByKind(db.KindIntent, 100000)
+	if err != nil {
+		return 0, 0
+	}
+	for _, in := range intents {
+		switch in.State {
+		case "open":
+			open++
+		case "running":
+			running++
+		}
+	}
+	return open, running
+}
+
 func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	active := ""
-	if t := s.m.ActiveTask(); t != nil {
+	if t := s.resolveTask(r, ""); t != nil {
 		active = t.ID
 	}
-	list := s.m.List()
-	toks, _ := s.m.PG().TokenTotalsAll()     // whole-task token totals, one query for all tasks
-	lastAct, _ := s.m.PG().LastActivityAll() // persisted last-activity per task, one query
-	goalCounts, _ := s.m.PG().GoalCountsAll() // goal progress per exploration, one query
+	list := s.tasksInSpace(requestSpaceID(r))
+	toks, _ := s.spaceDB(r).TokenTotalsAll()      // whole-task token totals, one query for all tasks
+	lastAct, _ := s.spaceDB(r).LastActivityAll()  // persisted last-activity per task, one query
+	goalCounts, _ := s.spaceDB(r).GoalCountsAll() // goal progress per exploration, one query
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
-		status := "created"
-		switch {
-		case isTerminalStatus(t.Status): // 持久化终态优先（done/failed/timeout）
-			status = t.Status
-		case t.Paused || s.engine.IsPaused(t.ID):
-			status = "paused"
-		case s.engine.Ready() && s.engine.Started(t.ID):
-			status = "running"
+		// 任务列表状态的诚实语义：in_flight 表示真实 Planner/Worker 调用；
+		// running intents 是 claim 状态的次级信号；不能仅凭 Engine loop 存在就声称"运行中"。
+		openIntents, runningIntents := taskIntentCounts(t)
+		running := int(s.engine.inflightCount(t.ID))
+		paused := t.Paused || s.engine.IsPaused(t.ID)
+		lastActivity := lastAct[t.ExpID]
+		if live := s.engine.LastActivity(t.ID); live > lastActivity {
+			lastActivity = live
 		}
+		state := deriveTaskListState(t.Status, paused, s.engine.ReadyFor(t) && s.engine.Started(t.ID), running, openIntents, runningIntents, lastActivity, time.Now().Unix())
+		status, mode, stalled := state.status, state.mode, state.stalled
+
 		dto := taskDTO(t, status)
 		dto.Tokens = tokenTotalDTO(toks[t.ExpID])
-		// prefer the live in-memory heartbeat (fresher) and fall back to the
-		// persisted max activity time (survives restarts) for run-duration display.
-		dto.LastActivity = lastAct[t.ExpID]
-		if live := s.engine.LastActivity(t.ID); live > dto.LastActivity {
-			dto.LastActivity = live
-		}
+		dto.EngineMode = mode
+		dto.InFlight = running
+		dto.Stalled = stalled
+		dto.LastActivity = lastActivity
+		dto.OpenIntents = openIntents
+		dto.RunningIntents = runningIntents
 		gc := goalCounts[t.ExpID]
 		dto.GoalsTotal = gc.Total
 		dto.GoalsMet = gc.Met
@@ -935,12 +1081,16 @@ func (s *Server) setActive(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	if _, ok := s.taskInSpace(r, req.ID); !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
 	if !s.m.SetActive(req.ID) {
 		writeErr(w, 404, "task not found")
 		return
 	}
 	// resume the engine for the opened task (idempotent — no-op if already running).
-	if t, ok := s.m.Task(req.ID); ok {
+	if t, ok := s.taskInSpace(r, req.ID); ok {
 		s.engine.Run(s.ctx, t)
 	}
 	writeJSON(w, 200, map[string]any{"active": req.ID})
@@ -960,7 +1110,7 @@ type editTaskReq struct {
 // immediately; a changed goal/description steers subsequent planning (no auto
 // re-decompose — pair with 继续运行 to act on a new goal).
 func (s *Server) editTask(w http.ResponseWriter, r *http.Request) {
-	t, ok := s.m.Task(r.PathValue("id"))
+	t, ok := s.taskInSpace(r, r.PathValue("id"))
 	if !ok {
 		writeErr(w, 404, "task not found")
 		return
@@ -989,7 +1139,7 @@ func (s *Server) editTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) control(w http.ResponseWriter, r *http.Request) {
-	t, ok := s.m.Task(r.PathValue("id"))
+	t, ok := s.taskInSpace(r, r.PathValue("id"))
 	if !ok {
 		writeErr(w, 404, "task not found")
 		return
@@ -1101,9 +1251,17 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		Proxy           string `json:"proxy"`
 		APIKey          string `json:"api_key"`
 		ReasoningEffort string `json:"reasoning_effort"`
-		ProfileID       *int64 `json:"profile_id"` // 测已存 profile 时传入：api_key 为空则用它存的 key
+		// 生成参数（ARTEX 语义）：与运行时保持一致，否则"测试通过、实跑 400"。
+		ThinkingType   string `json:"thinking_type"`
+		Streaming      *bool  `json:"streaming"`
+		MaxTokens      int    `json:"max_tokens"`
+		MaxTokensField string `json:"max_tokens_field"`
+		ProfileID      *int64 `json:"profile_id"` // 测已存 profile 时传入：api_key 为空则用它存的 key
 		// 会话头名：表单传入即用(含空串=不发)；未传(nil)且指定了 profile 时用其已存值。
 		SessionHeaderKey *string `json:"session_header_key"`
+		// 自定义请求头：同上语义 —— 表单传了就用表单的(空 map=不发)，未传且指定
+		// profile 时用其已存值。测试必须与真实运行带同一批头，否则网关鉴权失败。
+		CustomHeaders map[string]string `json:"custom_headers"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -1113,19 +1271,35 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// mirror production: send the SAME thinking params so a provider that rejects the
 	// reasoning_effort/thinking field fails the test too (no false "test ok, run 400").
 	cfg.ReasoningEffort = req.ReasoningEffort
+	cfg.ThinkingType = req.ThinkingType
+	cfg.MaxTokens = req.MaxTokens
+	cfg.MaxTokensField = req.MaxTokensField
+	if req.Streaming != nil {
+		cfg.NonStreaming = !*req.Streaming
+	}
 	// 同理带上会话头：opencode 等网关缺会话头直接 400，不带则测试与运行行为不一致。
 	if req.SessionHeaderKey != nil {
 		cfg.SessionHeaderKey = strings.TrimSpace(*req.SessionHeaderKey)
 	}
+	// 自定义请求头：先校验表单值（非法头名/换行/重名直接报错，别让它静默不生效）。
+	headers, herr := llm.NormalizeCustomHeaders(req.CustomHeaders)
+	if herr != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": herr.Error()})
+		return
+	}
+	cfg.CustomHeaders = headers
 	// API Key 解析优先级：表单输入 > 指定 profile 存的 key > 全局配置的 key。
 	// 已存 profile 的 key 不回传浏览器，所以测试已存配置时表单为空，需从 DB 取。
-	if (cfg.APIKey == "" || req.SessionHeaderKey == nil) && req.ProfileID != nil {
-		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
+	if (cfg.APIKey == "" || req.SessionHeaderKey == nil || req.CustomHeaders == nil) && req.ProfileID != nil {
+		if p, err := s.spaceDB(r).ProfileByID(*req.ProfileID); err == nil && p != nil {
 			if cfg.APIKey == "" {
 				cfg.APIKey = p.APIKey
 			}
 			if req.SessionHeaderKey == nil {
 				cfg.SessionHeaderKey = p.SessionHeaderKey
+			}
+			if req.CustomHeaders == nil {
+				cfg.CustomHeaders = p.CustomHeaders
 			}
 		}
 	}
@@ -1146,6 +1320,197 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "latency_ms": lat.Milliseconds(), "model": cfg.Model})
 }
 
+// probeLLMModels 拉取某个 LLM 配置能用的模型清单，给前端"获取模型"用。
+// 按格式走各自的列表接口：
+//
+//	openai    GET {base}/models            Authorization: Bearer
+//	anthropic GET {base}/v1/models         x-api-key + anthropic-version
+//
+// 两者响应形状不同（data[].id / data[].id+display_name），Gemini 兼容路径回 models[].name。
+// 只读接口，不写库；key 缺省时允许传 profile_id 复用已存 key（浏览器拿不到明文 key）。
+func (s *Server) probeLLMModels(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Provider  string `json:"provider"`
+		BaseURL   string `json:"base_url"`
+		Proxy     string `json:"proxy"`
+		APIKey    string `json:"api_key"`
+		ProfileID *int64 `json:"profile_id"`
+		// 自定义请求头：拉模型清单也是一次真实请求，必须带同一批头，
+		// 否则"能跑但拉不到模型"（网关鉴权只在列表接口上拦）。
+		CustomHeaders map[string]string `json:"custom_headers"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	format := "anthropic"
+	switch strings.TrimSpace(req.Provider) {
+	case "openai", "openai-responses":
+		format = "openai"
+	}
+	headers, herr := llm.NormalizeCustomHeaders(req.CustomHeaders)
+	if herr != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": herr.Error()})
+		return
+	}
+	key := strings.TrimSpace(req.APIKey)
+	base := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+	if (key == "" || req.CustomHeaders == nil) && req.ProfileID != nil {
+		if p, err := s.spaceDB(r).ProfileByID(*req.ProfileID); err == nil && p != nil {
+			if key == "" {
+				key = p.APIKey
+			}
+			if base == "" {
+				base = strings.TrimRight(p.BaseURL, "/")
+			}
+			if req.CustomHeaders == nil {
+				headers = p.CustomHeaders
+			}
+		}
+	}
+	if key == "" {
+		s.cfgMu.Lock()
+		key = s.llmCfg.APIKey
+		s.cfgMu.Unlock()
+	}
+	if key == "" {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": "未提供 API Key"})
+		return
+	}
+
+	// 规整 base：表单里可能贴的是完整端点，去掉路径尾巴后再拼列表接口。
+	// anthropic 分支额外回退到 OpenAI 路径——DeepSeek 等"Anthropic 兼容"网关只在自己的
+	// OpenAI 兼容路径上暴露模型清单（与 ARTEX 的候选顺序一致）。
+	var urls []string
+	switch format {
+	case "openai":
+		base = strings.TrimRight(strings.TrimSuffix(strings.TrimSuffix(base, "/chat/completions"), "/responses"), "/")
+		if base == "" {
+			base = "https://api.openai.com/v1"
+		}
+		urls = []string{base + "/models"}
+	default:
+		base = strings.TrimRight(strings.TrimSuffix(base, "/v1/messages"), "/")
+		if base == "" {
+			base = "https://api.anthropic.com"
+		}
+		urls = []string{base + "/v1/models"}
+		if strings.HasSuffix(base, "/v1") {
+			urls = append(urls, base+"/models")
+		}
+		if root := strings.TrimRight(strings.TrimSuffix(base, "/anthropic"), "/"); root != base {
+			urls = append(urls, root+"/models", root+"/v1/models")
+		}
+	}
+
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if p := strings.TrimSpace(req.Proxy); p != "" {
+		u, err := url.Parse(p)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5") {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "代理地址非法（需 http/https/socks5）"})
+			return
+		}
+		tr.Proxy = http.ProxyURL(u)
+	} else {
+		tr.Proxy = http.ProxyFromEnvironment
+	}
+	client := &http.Client{Transport: tr, Timeout: 25 * time.Second}
+
+	var lastErr string
+	for _, target := range urls {
+		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+		hreq, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		if err != nil {
+			cancel()
+			lastErr = err.Error()
+			continue
+		}
+		// anthropic 自己的 /v1/models 走 x-api-key；回退到 OpenAI 路径时走 Bearer。
+		// 两个头都带上最省事：Anthropic 忽略 Authorization，OpenAI 兼容网关忽略 x-api-key。
+		hreq.Header.Set("Authorization", "Bearer "+key)
+		if format != "openai" {
+			hreq.Header.Set("x-api-key", key)
+			hreq.Header.Set("anthropic-version", "2023-06-01")
+		}
+		hreq.Header.Set("Accept", "application/json")
+		llm.ApplyCustomHeaders(hreq, headers)
+		resp, err := client.Do(hreq)
+		if err != nil {
+			cancel()
+			lastErr = err.Error()
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		cancel()
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Sprintf("%s → HTTP %d %s", target, resp.StatusCode, strings.TrimSpace(string(body[:min(len(body), 200)])))
+			continue
+		}
+		models := parseModelList(body)
+		if len(models) == 0 {
+			lastErr = fmt.Sprintf("%s 返回里没有模型字段", target)
+			continue
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "endpoint": target, "models": models, "count": len(models)})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": false, "error": lastErr})
+}
+
+// parseModelList 兼容三种列表响应形状：OpenAI(data[].id)、Anthropic(data[].id+display_name)、
+// Gemini 兼容(models[].name / [].id)。
+func parseModelList(body []byte) []map[string]string {
+	var root map[string]any
+	if err := json.Unmarshal(body, &root); err != nil {
+		return nil
+	}
+	collect := func(items []any, nameKeys ...string) []map[string]string {
+		out := make([]map[string]string, 0, len(items))
+		seen := map[string]bool{}
+		for _, item := range items {
+			obj, _ := item.(map[string]any)
+			if obj == nil {
+				continue
+			}
+			id, _ := obj["id"].(string)
+			if id == "" {
+				id, _ = obj["name"].(string)
+			}
+			if id == "" {
+				id, _ = obj["model"].(string)
+			}
+			id = strings.TrimSpace(id)
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			label := ""
+			for _, k := range append([]string{"display_name", "displayName", "name"}, nameKeys...) {
+				if v, ok := obj[k].(string); ok && v != "" && v != id {
+					label = v
+					break
+				}
+			}
+			row := map[string]string{"id": id}
+			if label != "" {
+				row["name"] = label
+			}
+			out = append(out, row)
+		}
+		return out
+	}
+	if arr, ok := root["data"].([]any); ok {
+		if list := collect(arr); len(list) > 0 {
+			return list
+		}
+	}
+	if arr, ok := root["models"].([]any); ok {
+		return collect(arr)
+	}
+	return nil
+}
+
 type createTaskReq struct {
 	Name           string `json:"name"` // 简短任务名/目标(可选)
 	Description    string `json:"description"`
@@ -1161,48 +1526,17 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
-	if strings.TrimSpace(req.Description) == "" {
-		req.Description = "未命名任务"
-	}
-	// validate the pinned profile up front (must exist + be usable), so a bad id fails
-	// task creation instead of silently falling back to the active profile at run time.
-	if req.LLMProfileID != nil {
-		if _, ok := s.loadProfileConfig(*req.LLMProfileID); !ok {
-			writeErr(w, 400, "所选 LLM 配置不存在或未设置 API Key")
-			return
-		}
-	}
-	if req.TimeoutSeconds < 0 {
-		req.TimeoutSeconds = 0
-	}
-	t, err := s.m.CreateTask(strings.TrimSpace(req.Name), req.Description, req.Goal, strings.TrimSpace(req.Egress), req.LLMProfileID, req.TimeoutSeconds)
+	t, err := s.createTaskFromRequest(requestSpaceID(r), req)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeErr(w, taskCreationHTTPStatus(err), err.Error())
 		return
 	}
-	log.Printf("[task] 新建任务 #%s «%s» 目标: %s", t.ID, req.Description, req.Goal)
+	log.Printf("[task] 新建任务 #%s «%s» 目标: %s", t.ID, t.Description, t.Goal)
 	// seed initial asset(s) from goal/description so the event-driven loop has a root.
-	s.seed(t, req.Description+" "+req.Goal)
+	s.seed(t, t.Description+" "+t.Goal)
 	// Return immediately — goal decomposition is async so the UI isn't blocked.
 	writeJSON(w, 201, t)
-	// Background: emit round-0 marker, decompose goals via LLM, then start engine.
-	// Engine starts only after goals are seeded to avoid a race where the planner
-	// fires before any goal nodes exist.
-	go func() {
-		s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
-			Summary: "第 0 轮目标拆解"})
-		goals := s.createGoals(s.ctx, t, func(r db.Activity) {
-			s.engine.emitActivity(t, r)
-		})
-		for _, g := range goals {
-			summary := g.Text
-			if g.VulnClass != "" {
-				summary = fmt.Sprintf("[%s] %s", g.VulnClass, g.Text)
-			}
-			s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "text", Summary: summary})
-		}
-		s.engine.Run(s.ctx, t)
-	}()
+	s.startCreatedTask(t)
 }
 
 var (
@@ -1291,13 +1625,14 @@ func (s *Server) seed(t *Task, text string) {
 		u += ":" + strconv.Itoa(port)
 	}
 	var rootID int64
-	if as := s.m.Assets(); as != nil {
+	seedTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	if as := s.m.pg.AssetsForSpace(t.SpaceID); as != nil {
 		if net.ParseIP(host) != nil {
-			rootID, _ = as.UpsertIP(db.UpsertIPReq{IP: host})
+			rootID, _ = as.UpsertIP(db.UpsertIPReq{IP: host, TaskID: seedTaskID})
 		} else if scheme == "https" || scheme == "http" {
-			rootID, _ = as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: u})
+			rootID, _ = as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: u, TaskID: seedTaskID})
 		} else {
-			rootID, _ = as.UpsertRootDomain(db.UpsertRootDomainReq{Domain: host})
+			rootID, _ = as.UpsertRootDomain(db.UpsertRootDomainReq{Domain: host, TaskID: seedTaskID})
 		}
 	}
 	// anchor the seeded assets to this task's begin root as lineage/provenance
@@ -1312,7 +1647,7 @@ func (s *Server) seed(t *Task, text string) {
 }
 
 func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
-	t, ok := s.m.Task(r.PathValue("id"))
+	t, ok := s.taskInSpace(r, r.PathValue("id"))
 	if !ok {
 		writeErr(w, 404, "task not found")
 		return
@@ -1320,10 +1655,8 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, t)
 }
 
-
-
 func (s *Server) frontier(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		writeJSON(w, 200, []any{})
 		return
@@ -1337,7 +1670,7 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 	// 带 task 参数 → 仅该任务（任务概览/发现 Tab 用），从 exploration_nodes 读（任务在则节点在）。
 	taskParam := r.URL.Query().Get("task")
 	if taskParam == "" {
-		fs, _ := s.m.pg.ListFindings(500)
+		fs, _ := s.spaceDB(r).ListFindings(500)
 		out := make([]FindingDTO, 0, len(fs))
 		for _, f := range fs {
 			out = append(out, findingFromDB(f))
@@ -1345,7 +1678,7 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, s.mergeEnrichmentSummary(out))
 		return
 	}
-	t := s.m.ResolveTask(taskParam)
+	t := s.resolveTask(r, taskParam)
 	if t == nil {
 		writeJSON(w, 200, []any{})
 		return
@@ -1384,7 +1717,7 @@ func (s *Server) mergeEnrichmentSummary(dtos []FindingDTO) []FindingDTO {
 }
 
 func (s *Server) intents(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		writeJSON(w, 200, []any{})
 		return
@@ -1395,7 +1728,7 @@ func (s *Server) intents(w http.ResponseWriter, r *http.Request) {
 
 // explorationGraph returns the whole exploration chain (task graph) as nodes+edges.
 func (s *Server) explorationGraph(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		writeJSON(w, 200, map[string]any{"nodes": []any{}, "edges": []any{}})
 		return
@@ -1407,7 +1740,7 @@ func (s *Server) explorationGraph(w http.ResponseWriter, r *http.Request) {
 
 // activity returns the worker execution step log (incremental via ?since=seq).
 func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		writeJSON(w, 200, map[string]any{"items": []any{}, "cursor": 0})
 		return
@@ -1425,13 +1758,16 @@ func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"items": activityDTOs(items), "cursor": cursor})
+	// 给每条活动补"意图在本任务内的序号"：exploration_nodes.id 是全库自增，
+	// 跨空间不重置（新空间首个意图可能显示 #528，接着上个空间的 #524），
+	// UI 用序号才不会看起来像 bug。
+	writeJSON(w, 200, map[string]any{"items": activityDTOsWithSeq(items, s.intentSeqMap(t)), "cursor": cursor})
 }
 
 // tokenStats returns per-worker token usage (input/output/cache read/write) for a
 // task — main agent, planner, and each work#N.
 func (s *Server) tokenStats(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		writeJSON(w, 200, map[string]any{"workers": []any{}})
 		return
@@ -1453,7 +1789,7 @@ func (s *Server) tokenDailyStats(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, []any{})
 		return
 	}
-	buckets, err := s.m.pg.TokenDailyAll(days)
+	buckets, err := s.spaceDB(r).TokenDailyAll(days)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -1472,7 +1808,7 @@ func (s *Server) conversationTokens(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, []any{})
 		return
 	}
-	rows, err := s.m.pg.ConversationTokenSummaries()
+	rows, err := s.spaceDB(r).ConversationTokenSummaries()
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -1511,9 +1847,9 @@ func (s *Server) getLogsHistory(w http.ResponseWriter, r *http.Request) {
 		err  error
 	)
 	if before <= 0 {
-		rows, err = s.m.pg.RecentLogs(limit)
+		rows, err = s.spaceDB(r).RecentLogs(limit)
 	} else {
-		rows, err = s.m.pg.ListLogsBefore(before, limit)
+		rows, err = s.spaceDB(r).ListLogsBefore(before, limit)
 	}
 	if err != nil {
 		writeErr(w, 500, "db: "+err.Error())
@@ -1586,7 +1922,7 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		writeErr(w, 404, "task not found")
 		return
@@ -1667,7 +2003,7 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 
 // activityDetail lazily returns the full detail blob for one step.
 func (s *Server) activityDetail(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		writeErr(w, 404, "no task")
 		return
@@ -1680,7 +2016,6 @@ func (s *Server) activityDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"detail": d})
 }
-
 
 // parseTrafficFilter 从查询串解析高级筛选（路径 / 状态码桶 2xx..5xx / 响应长度区间）。
 func parseTrafficFilter(q url.Values) traffic.TrafficFilter {
@@ -1709,7 +2044,7 @@ func parseTrafficFilter(q url.Values) traffic.TrafficFilter {
 // finished task never swallows a later task that reused the same target host.
 // (0,0) when the task row is missing → window unbounded (host-only scoping, old behavior).
 func (s *Server) taskTrafficWindow(taskID int64) (int64, int64) {
-	tk, err := s.m.pg.GetTask(taskID)
+	tk, err := s.m.taskDB(strconv.FormatInt(taskID, 10)).GetTask(taskID)
 	if err != nil || tk == nil {
 		return 0, 0
 	}
@@ -1725,7 +2060,7 @@ func (s *Server) taskTrafficWindow(taskID int64) (int64, int64) {
 }
 
 func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
-	tr := s.m.Traffic()
+	tr := s.requestTraffic(r)
 	if tr == nil {
 		writeJSON(w, 200, map[string]any{"enabled": false, "exchanges": []any{}})
 		return
@@ -1741,7 +2076,7 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	// 双重圈定。只按 host 圈会把同 host 的其它测试（如首次测试）也带进来；叠加时间窗后，
 	// 同一 host 上不同时间跑的两次测试就能干净分开（与复现步骤↔流量关联用的是同一套窗口）。
 	if taskID, _ := strconv.ParseInt(q.Get("task"), 10, 64); taskID > 0 {
-		hosts, _ := s.m.Assets().HostsForTask(taskID)
+		hosts, _ := s.spaceDB(r).Assets().HostsForTask(taskID)
 		tmin, tmax := s.taskTrafficWindow(taskID)
 		filter.TsMin, filter.TsMax = tmin, tmax
 		ex, matched, _ = tr.PageHosts(hosts, q.Get("method"), q.Get("q"), filter, page, size)
@@ -1768,13 +2103,13 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, map[string]any{
-		"enabled":       s.m.TrafficEnabled(), // reflect the capture toggle
-		"proxy":         s.m.ProxyAddr(),
-		"count":         count,   // total recorded (unfiltered)
-		"total":         matched, // rows matching the current filter (for pagination)
-		"page":          page,
-		"size":          size,
-		"exchanges":     dtos,
+		"enabled":        s.m.TrafficEnabled(), // reflect the capture toggle
+		"proxy":          s.m.ProxyAddr(),
+		"count":          count,   // total recorded (unfiltered)
+		"total":          matched, // rows matching the current filter (for pagination)
+		"page":           page,
+		"size":           size,
+		"exchanges":      dtos,
 		"status_buckets": buckets, // {2:N,3:N,4:N,5:N} — true distribution for the dashboard
 	})
 }
@@ -1782,7 +2117,7 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 // getTrafficExchange returns the full raw request/response of one exchange,
 // read on demand from the traffic tree (bodies are not in the paged list).
 func (s *Server) getTrafficExchange(w http.ResponseWriter, r *http.Request) {
-	tr := s.m.Traffic()
+	tr := s.requestTraffic(r)
 	if tr == nil {
 		writeErr(w, 404, "traffic disabled")
 		return
@@ -1804,7 +2139,7 @@ func (s *Server) getTrafficExchange(w http.ResponseWriter, r *http.Request) {
 // so a deep-link from a finding can open that exact packet's detail even when it
 // isn't on the current traffic page.
 func (s *Server) getTrafficMeta(w http.ResponseWriter, r *http.Request) {
-	tr := s.m.Traffic()
+	tr := s.requestTraffic(r)
 	if tr == nil {
 		writeErr(w, 404, "traffic disabled")
 		return
@@ -1833,15 +2168,15 @@ func (s *Server) settingsPayload() map[string]any {
 	on, backend, braveKey, tavilyKey, proxy := s.m.WebSearch()
 	pyStored, _, _ := s.m.pg.GetSetting(settingPythonInterp)
 	return map[string]any{
-		"traffic_capture":     s.m.TrafficEnabled(),
-		"web_search_enabled":  on,
-		"web_search_backend":  backend,
-		"brave_key_set":       strings.TrimSpace(braveKey) != "",
-		"tavily_key_set":      strings.TrimSpace(tavilyKey) != "",
-		"web_search_proxy":    proxy,                       // 独立出口代理(http/https/socks5)，空=直连
-		"global_proxy":        s.m.GlobalProxy(),           // 全局出口代理：agent 目标流量经它出网(作 MITM 上游)，空=直连
-		"python_interpreter":  strings.TrimSpace(pyStored), // 用户/自动设的值(空=用运行时检测)
-		"workers":             s.m.Workers(),               // 并发工作 agent 数(默认3)；对之后启动的任务生效
+		"traffic_capture":    s.m.TrafficEnabled(),
+		"web_search_enabled": on,
+		"web_search_backend": backend,
+		"brave_key_set":      strings.TrimSpace(braveKey) != "",
+		"tavily_key_set":     strings.TrimSpace(tavilyKey) != "",
+		"web_search_proxy":   proxy,                       // 独立出口代理(http/https/socks5)，空=直连
+		"global_proxy":       s.m.GlobalProxy(),           // 全局出口代理：agent 目标流量经它出网(作 MITM 上游)，空=直连
+		"python_interpreter": strings.TrimSpace(pyStored), // 用户/自动设的值(空=用运行时检测)
+		"workers":            s.m.Workers(),               // 并发工作 agent 数(默认3)；对之后启动的任务生效
 	}
 }
 
@@ -1852,7 +2187,7 @@ func (s *Server) pgDetectPython(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "未检测到 python(python3/python 均不在 PATH)")
 		return
 	}
-	if err := s.m.pg.SetSetting(settingPythonInterp, p); err != nil {
+	if err := s.spaceDB(r).SetSetting(settingPythonInterp, p); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -1893,7 +2228,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.PythonInterp != nil {
-		if err := s.m.pg.SetSetting(settingPythonInterp, strings.TrimSpace(*req.PythonInterp)); err != nil {
+		if err := s.spaceDB(r).SetSetting(settingPythonInterp, strings.TrimSpace(*req.PythonInterp)); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -2072,7 +2407,7 @@ func (s *Server) chatLockFor(id string) *sync.Mutex {
 }
 
 func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		writeErr(w, 404, "no active task")
 		return
@@ -2121,7 +2456,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			// agent session shows its work live, like worker/planner.
 			emit := func(rec db.Activity) { s.engine.emitActivity(t, rec) }
 			maTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
-			if _, err := ma.Chat(ctx, maTaskID, s.m.Assets(), t.Store, t.Goal, req.Message, emit, t.Notify); err != nil && ctx.Err() == nil {
+			if _, err := ma.Chat(ctx, maTaskID, s.m.pg.AssetsForSpace(t.SpaceID), t.Store, t.Goal, req.Message, emit, t.Notify); err != nil && ctx.Err() == nil {
 				s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", IsError: true, Summary: "（主 Agent 出错：" + err.Error() + "）"})
 			}
 		}()
@@ -2137,7 +2472,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 // Mirrors pgStopConversation: cancels only the current turn; planner/workers are
 // unaffected and continue running. The user can send a new message immediately.
 func (s *Server) stopChat(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.PathValue("id"))
+	t := s.resolveTask(r, r.PathValue("id"))
 	if t == nil {
 		writeErr(w, 404, "task not found")
 		return
@@ -2167,7 +2502,7 @@ func (s *Server) fallbackChat(t *Task, msg string) string {
 		_, _ = t.Store.AddNode(db.KindHint, map[string]any{"text": text}, 0, "active", "human", nil)
 		return "已记录提示，规划者下次会读到：" + text
 	default:
-		assetCounts, _ := s.m.Assets().CountsByType()
+		assetCounts, _ := s.m.pg.AssetsForSpace(t.SpaceID).CountsByType()
 		assets := 0
 		for _, c := range assetCounts {
 			assets += c
@@ -2179,7 +2514,7 @@ func (s *Server) fallbackChat(t *Task, msg string) string {
 }
 
 func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		writeErr(w, 404, "no active task")
 		return
@@ -2187,7 +2522,7 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	findings, _ := t.Store.ListByKind(db.KindFinding, 1000) // 纯漏洞（事实是独立的 KindFact，不进报告）
 	counts := map[string]int{}
 	for _, ty := range []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"} {
-		ns, _ := s.m.Assets().QueryByType(ty, 100000, 0)
+		ns, _ := s.spaceDB(r).Assets().QueryByType(ty, 100000, 0)
 		if len(ns) > 0 {
 			counts[ty] = len(ns)
 		}
@@ -2202,7 +2537,7 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) getAudit(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		writeJSON(w, 200, []any{})
 		return
@@ -2221,7 +2556,7 @@ func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Space-ID")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(204)
 			return
@@ -2245,4 +2580,26 @@ func atoiDefault(s string, d int) int {
 		return n
 	}
 	return d
+}
+
+// intentSeqMap 返回本任务内「意图节点 id → 连续序号(1..N)」的映射。
+// 只数 intent 节点（fact/goal/finding 不参与编号），按 id 升序即时间序。
+func (s *Server) intentSeqMap(t *Task) map[int64]int {
+	if t == nil || t.Store == nil {
+		return nil
+	}
+	nodes, err := t.Store.Nodes(5000)
+	if err != nil {
+		return nil
+	}
+	out := make(map[int64]int, len(nodes))
+	seq := 0
+	for _, n := range nodes {
+		if n.Kind != "intent" {
+			continue
+		}
+		seq++
+		out[n.ID] = seq
+	}
+	return out
 }

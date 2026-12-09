@@ -31,6 +31,17 @@ var wrapupDefaults = map[string]string{
 	"mainagent": mainAgentWrapUpDefault,
 }
 
+// effectiveWrapup applies code-fixed worker self-check after the admin-editable
+// base prompt. This preserves customization while guaranteeing the R6 checklist
+// cannot be silently removed by a stale/short DB prompt.
+func effectiveWrapup(agentKey string) string {
+	base := resolveWrapup(agentKey)
+	if agentKey == "worker" {
+		return base + workerBatchCheck
+	}
+	return base
+}
+
 // wrapupTurnDefaults: 各 agent 收尾阶段【自身】的轮数预算内置默认(可被后台 >0 覆盖)。
 // worker 写回可能占几轮(record_fact/insert_assets)故给 4;其余给 5。未命中走 genericWrapupTurns。
 var wrapupTurnDefaults = map[string]int{
@@ -40,6 +51,23 @@ var wrapupTurnDefaults = map[string]int{
 }
 
 const genericWrapupTurns = 5
+
+const workerBatchCheck = `
+
+【收尾自检（只做一次，约 20 秒；不要因此开启新一轮长扫描）】
+- 覆盖：当前意图里是否有明确目标/参数/端口还未给出结论？
+- 验证：是否有 XSS/SSRF/越权等候选只扫了还没重放？有则 xss_verify 或做最小验证；别把候选上报。
+- 失败留痕：每种明确失败手法是否有 record_attempt（host+technique+outcome），下次不必从头猜？
+- 原语：是否发现了可复用的 credential/token/可写路径/SSRF 入口？真实观测到才在 record_fact 填 primitive_type + primitive_host。
+- 证据：新 finding 是否有本次真实请求+响应？若没有，不要为了收尾硬造 finding。
+清单完成后立即写回（facts/attempts/findings），然后按要求结束；**不要开新批次/新扫描**。`
+
+// WorkerWrapUpPrompt 返回 worker 的有效收尾提示词（DB 覆盖或代码默认）+ R6 自检。
+// R6 自检故意作为代码固定尾巴：DB 里存的旧收尾词不能让这个短检查静默消失。
+func WorkerWrapUpPrompt() string {
+	base := resolveWrapup("worker")
+	return base + workerBatchCheck
+}
 
 const plannerWrapUpDefault = "你本轮规划的步数即将用尽——注意只是【这一轮】结束,系统之后仍会随态势变化再次唤醒你继续规划,并非任务终止,你无需在此收束整个规划。请把本轮已经想清楚的结论落地、别让这一轮白跑,但也【不要为了收尾硬凑意图】(本轮 0 个意图仍是完全正常的结果)：(1) 若已判断出【当前就该派发】的探索方向,用一次 add_intent 批量提交(想好的别憋着不发);(2) 对已被某发现/事实证明达成的目标,调 prove_goal 标记 met(别漏判);(3) 若识别出需要分步的串行利用链,用 TodoWrite 记下,便于下次唤醒接着派。做完直接结束本轮,无需输出总结文本。"
 
@@ -93,7 +121,7 @@ func resolveWrapupTurns(agentKey string) int {
 // (reads DB live), so edits apply on the next run without a restart.
 func wrapupSettlement(agentKey string, disabledTools []string) *harness.Settlement {
 	return &harness.Settlement{
-		Prompt:        resolveWrapup(agentKey),
+		Prompt:        effectiveWrapup(agentKey),
 		DisabledTools: disabledTools,
 		MaxTurns:      resolveWrapupTurns(agentKey),
 	}
@@ -137,6 +165,22 @@ func resolveTaskTimeoutWrapup(agentKey string) string {
 	return TaskTimeoutWrapupDefault(agentKey)
 }
 
+// effectiveTaskTimeoutWrapup 在任务超时收尾词之后追加 R6 收尾自检。
+//
+// 为什么必须单独处理：任务超时走 PromptByReason，不经过 effectiveWrapup，
+// 若只在 per-run 路径追加，worker 在"整个任务到点"这条最容易烂尾的路径上
+// 反而没有自检清单——恰是最需要它的时候没有。
+func effectiveTaskTimeoutWrapup(agentKey string) string {
+	base := resolveTaskTimeoutWrapup(agentKey)
+	if strings.TrimSpace(base) == "" {
+		return ""
+	}
+	if agentKey == "worker" {
+		return base + workerBatchCheck
+	}
+	return base
+}
+
 func resolveTaskTimeoutTurns(agentKey string) int {
 	if WrapupTaskTimeoutTurnsOverride != nil {
 		if v, ok := WrapupTaskTimeoutTurnsOverride(agentKey); ok && v > 0 {
@@ -154,14 +198,14 @@ func resolveTaskTimeoutTurns(agentKey string) int {
 //
 // 交给 harness 的 PromptByReason 在收尾时按【实际】reason 现场挑，无 build 时错配。
 func wrapupSettlementForTask(agentKey string, disabledTools []string, clamped bool) *harness.Settlement {
-	perRun := resolveWrapup(agentKey)
+	perRun := effectiveWrapup(agentKey)
 	st := &harness.Settlement{
-		Prompt:        perRun, // 兜底(也是非 clamped 时两种 reason 的取值)
+		Prompt:        effectiveWrapup(agentKey), // 兜底(也是非 clamped 时两种 reason 的取值)
 		DisabledTools: disabledTools,
 		MaxTurns:      resolveWrapupTurns(agentKey),
 	}
 	if clamped {
-		if tt := resolveTaskTimeoutWrapup(agentKey); tt != "" {
+		if tt := effectiveTaskTimeoutWrapup(agentKey); tt != "" {
 			st.PromptByReason = map[harness.TerminalReason]string{
 				harness.ReasonTimeout:  tt,     // 任务到点
 				harness.ReasonMaxTurns: perRun, // 步数先耗尽、任务还剩时间

@@ -130,7 +130,7 @@ func (s *Server) interceptToggleRule(w http.ResponseWriter, r *http.Request) {
 // --- pending (ask) ---
 
 func (s *Server) interceptListPending(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -146,7 +146,7 @@ func (s *Server) interceptListPending(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) interceptGetOne(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -168,7 +168,7 @@ func (s *Server) interceptGetOne(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) interceptListTaskItems(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -189,7 +189,7 @@ func (s *Server) interceptListTaskItems(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -205,6 +205,10 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w, r)
+	if pg == nil {
+		return
+	}
 	id, ok := pathInt(r, "id")
 	if !ok {
 		writeErr(w, 400, "bad pending id")
@@ -219,6 +223,14 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Decision != "allowed" && req.Decision != "denied" {
 		writeErr(w, 400, "decision 必须是 allowed 或 denied")
+		return
+	}
+	// Validate ownership with the request-scoped DB before touching the global in-memory resolver.
+	if p, err := pg.GetInterceptPending(id); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	} else if p == nil {
+		writeErr(w, 404, "not found")
 		return
 	}
 	if err := s.m.interceptor.Decide(id, req.Decision == "allowed"); err != nil {

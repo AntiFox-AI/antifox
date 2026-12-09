@@ -6,9 +6,10 @@ import { usePathname } from "next/navigation";
 
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
-import { cn } from "@/lib/utils";
 import { useCurrentUser } from "@/hooks/use-current-user";
+import { cn } from "@/lib/utils";
 
+import { FunctionBar } from "./function-bar";
 import { AccountSwitcher } from "./sidebar/account-switcher";
 import { LanguageSwitcher } from "./sidebar/language-switcher";
 import { LayoutControls } from "./sidebar/layout-controls";
@@ -61,6 +62,7 @@ export function MainContent({ children }: { children: ReactNode }) {
           </div>
         </div>
       </header>
+      <FunctionBar />
       <div className="min-h-0 min-w-0 flex-1 overflow-x-hidden p-4 has-data-[content-padding=false]:p-0 md:p-6 md:has-data-[content-padding=false]:p-0">
         {children}
       </div>

@@ -30,9 +30,31 @@ func complete(ctx context.Context, pg *db.DB, system, user string, maxTokens int
 	if err != nil || p == nil || strings.TrimSpace(p.APIKey) == "" {
 		return "", fmt.Errorf("no active LLM profile")
 	}
+	return completeWithProfile(ctx, p, system, user, maxTokens)
+}
+
+// completeWithProfile 用**显式指定**的 profile 做一次性补全。
+//
+// 为什么需要：有些场景（如 XScan 候选验证）不属于报告角色，且平台可能没有全局默认
+// LLM（所有任务都用各自绑定的 profile），此时 ReportRoleProfile 会返回 nil。调用方
+// 自行解析出可用的 profile 后，用本函数执行，避免把"没有全局默认"误判成"没有 LLM"。
+func completeWithProfile(ctx context.Context, p *db.LLMProfile, system, user string, maxTokens int) (string, error) {
+	if p == nil || strings.TrimSpace(p.APIKey) == "" {
+		return "", fmt.Errorf("no active LLM profile")
+	}
 	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
 	cfg.ReasoningEffort = p.ReasoningEffort
+	// 与运行时一致：思考开关/流式/上限字段名都跟随配置（MaxTokens 由调用方显式给，
+	// 报告各段的输出预算是固定的，不被 profile 覆盖）。
+	cfg.ThinkingType = p.ThinkingType
+	cfg.NonStreaming = !p.Streaming
+	cfg.MaxTokensField = p.MaxTokensField
+	cfg.CustomHeaders = p.CustomHeaders // 报告富化也走同一份自定义请求头
+	// 会话头必须带：部分网关（如 llm.2333.bot.cd）要求 SessionHeaderKey 才放行，
+	// 缺了会被判成"凭证无效(401)"。与运行时/api/llm/test 保持同一批请求头，
+	// 否则会出现"任务能跑、验证/富化永远 401"这种极难排查的错位。
+	cfg.SessionHeaderKey = p.SessionHeaderKey
 	prov, err := cfg.NewProvider()
 	if err != nil {
 		return "", err
@@ -242,4 +264,18 @@ func cleanJSON(s string) string {
 		}
 	}
 	return s
+}
+
+// Complete 是包内一次性补全原语的对外的薄封装。
+//
+// 用途：平台侧需要"问模型一个判定、拿回 JSON"的场景（例如 XScan 模块的候选验证）。
+// 走与报告富化同一套角色化 LLM 配置（ReportRoleProfile，未绑定则回退全局激活），
+// 因此不会绕过平台的模型选择与限速。
+func Complete(ctx context.Context, pg *db.DB, system, user string, maxTokens int) (string, error) {
+	return complete(ctx, pg, system, user, maxTokens)
+}
+
+// CompleteWithProfile 同 Complete，但使用调用方显式解析出的 LLM profile。
+func CompleteWithProfile(ctx context.Context, p *db.LLMProfile, system, user string, maxTokens int) (string, error) {
+	return completeWithProfile(ctx, p, system, user, maxTokens)
 }

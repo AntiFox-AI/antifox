@@ -128,17 +128,20 @@ function intentStatus(state: string): SessionStatus {
 
 // Derive worker sessions from running/open intents — there is no backend
 // sessions endpoint, so intents (≈ worker units) are the closest real source.
-function intentToSession(n: TaskNode): Session {
+function intentToSession(n: TaskNode, seq = 0): Session {
   const label = (n.payload ?? "").trim();
   const state = intentStatus(n.state);
   return {
     id: n.id,
     role: "worker",
-    title: label || `Intent ${n.id}`,
+    title: label || `意图 ${seq || n.id}`,
     status: state,
     live: state === "running",
     last_activity: n.ts,
     intent_id: n.id,
+    // 序号：本任务内从 1 开始。node id 是全库自增，跨空间不重置，
+    // 直接显示会出现"新空间第一个意图是 #528"的观感问题。
+    intent_seq: seq,
   };
 }
 
@@ -171,9 +174,9 @@ function SessionItem({
       )}
     >
       {icon ?? <span className="size-3.5 shrink-0" />}
-      {s.intent_id && (
+      {(s.intent_seq || s.intent_id) && (
         <span className="shrink-0 rounded bg-muted px-1 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground">
-          #{s.intent_id}
+          #{s.intent_seq || s.intent_id}
         </span>
       )}
       <span className="min-w-0 flex-1 truncate">{displayTitle}</span>
@@ -311,7 +314,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   }, [taskId]);
 
   const workerSessions = React.useMemo(
-    () => intents.map(intentToSession),
+    () => intents.map((n, i) => intentToSession(n, i + 1)),
     [intents],
   );
 

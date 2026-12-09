@@ -3,6 +3,8 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"time"
 )
 
@@ -34,21 +36,67 @@ type LLMProfile struct {
 	// SessionHeaderKey, 非空时让每次 LLM 请求带一个自定义 HTTP 头(头名=该值、头值=当前会话
 	// session id)，供按 session 做提示缓存/粘性路由的网关(如 opencode zen)。空=不发送。
 	SessionHeaderKey string `json:"session_header_key,omitempty"`
+	// 以下几项沿用 ARTEX 的生成参数字段语义：
+	// ThinkingType 独立控制思考开关：""=不发送(默认)，"disabled"/"enabled"。
+	// 与 ReasoningEffort 解耦（后者只控制强度）。
+	ThinkingType string `json:"thinking_type"`
+	// Streaming=true(默认)走 SSE 流式；false 发 stream:false 单包响应，
+	// 用于 SSE 不稳的网关（代价是没有实时进度）。
+	Streaming bool `json:"streaming"`
+	// MaxTokens 单次回复输出上限；0=不发送，交给网关默认值。
+	MaxTokens int `json:"max_tokens"`
+	// MaxTokensField 仅 openai 格式生效：""=max_tokens(默认)；
+	// "max_completion_tokens"=o 系列/gpt-5 必需的新字段名。
+	MaxTokensField string `json:"max_tokens_field"`
+	// CustomHeaders 是每次 LLM 请求都要带的额外 HTTP 头（头名→头值），用于需要
+	// 额外鉴权/租户标识/反代标记的网关。在协议内建头之后应用，因此同名会覆盖内建值；
+	// 动态会话头(SessionHeaderKey)在 transport 层更晚写入，冲突时会话头优先。
+	//
+	// nil 与空 map 语义不同：nil=本次没提供(更新时保留已存值)，空 map=显式清空。
+	CustomHeaders map[string]string `json:"custom_headers,omitempty"`
+}
+
+// profileColsWithKey / profileColsHint 是读写共用的列清单。新增字段时两处都要改，
+// 顺序与下面各处 Scan 严格对应（api_key 与 api_key_hint 二选一）。
+const profileColsWithKey = `id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,COALESCE(priority,0),COALESCE(pool_exclude,false),COALESCE(session_header_key,''),COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(custom_headers,'{}'::jsonb)::text`
+
+const profileColsHint = `id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key_hint,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,COALESCE(priority,0),COALESCE(pool_exclude,false),COALESCE(session_header_key,''),COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(custom_headers,'{}'::jsonb)::text`
+
+func scanProfile(sc interface{ Scan(...any) error }) (*LLMProfile, error) {
+	var p LLMProfile
+	var headers string
+	err := sc.Scan(&p.ID, &p.Name, &p.Format, &p.BaseURL, &p.Proxy, &p.Model, &p.APIKeyHint,
+		&p.RatePerSecond, &p.RatePerMinute, &p.ContextWindowK, &p.ReasoningEffort, &p.IsDefault,
+		&p.Priority, &p.PoolExclude, &p.SessionHeaderKey, &p.ThinkingType, &p.Streaming,
+		&p.MaxTokens, &p.MaxTokensField, &headers)
+	p.CustomHeaders = parseCustomHeaders(headers)
+	return &p, err
+}
+
+func scanProfileWithKey(sc interface{ Scan(...any) error }) (*LLMProfile, error) {
+	var p LLMProfile
+	var headers string
+	err := sc.Scan(&p.ID, &p.Name, &p.Format, &p.BaseURL, &p.Proxy, &p.Model, &p.APIKey,
+		&p.RatePerSecond, &p.RatePerMinute, &p.ContextWindowK, &p.ReasoningEffort, &p.IsDefault,
+		&p.Priority, &p.PoolExclude, &p.SessionHeaderKey, &p.ThinkingType, &p.Streaming,
+		&p.MaxTokens, &p.MaxTokensField, &headers)
+	p.CustomHeaders = parseCustomHeaders(headers)
+	return &p, err
 }
 
 func (d *DB) ListProfiles() ([]*LLMProfile, error) {
-	rows, err := d.Query(`SELECT id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key_hint,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,COALESCE(priority,0),COALESCE(pool_exclude,false),COALESCE(session_header_key,'') FROM llm_profiles ORDER BY id`)
+	rows, err := d.Query(`SELECT ` + profileColsHint + ` FROM llm_profiles ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []*LLMProfile
 	for rows.Next() {
-		var p LLMProfile
-		if err := rows.Scan(&p.ID, &p.Name, &p.Format, &p.BaseURL, &p.Proxy, &p.Model, &p.APIKeyHint, &p.RatePerSecond, &p.RatePerMinute, &p.ContextWindowK, &p.ReasoningEffort, &p.IsDefault, &p.Priority, &p.PoolExclude, &p.SessionHeaderKey); err != nil {
+		p, err := scanProfile(rows)
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, &p)
+		out = append(out, p)
 	}
 	return out, rows.Err()
 }
@@ -57,7 +105,7 @@ func (d *DB) ListProfiles() ([]*LLMProfile, error) {
 // WITH their api keys, ordered active-first then priority DESC / id ASC — the chain
 // order the Pool consumes (the caller still forces the active profile to the head).
 func (d *DB) PoolProfiles() ([]*LLMProfile, error) {
-	rows, err := d.Query(`SELECT id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,COALESCE(priority,0),COALESCE(pool_exclude,false),COALESCE(session_header_key,'')
+	rows, err := d.Query(`SELECT ` + profileColsWithKey + `
 FROM llm_profiles WHERE COALESCE(pool_exclude,false)=false AND COALESCE(api_key,'')<>'' ORDER BY is_default DESC, priority DESC, id ASC`)
 	if err != nil {
 		return nil, err
@@ -65,11 +113,11 @@ FROM llm_profiles WHERE COALESCE(pool_exclude,false)=false AND COALESCE(api_key,
 	defer rows.Close()
 	var out []*LLMProfile
 	for rows.Next() {
-		var p LLMProfile
-		if err := rows.Scan(&p.ID, &p.Name, &p.Format, &p.BaseURL, &p.Proxy, &p.Model, &p.APIKey, &p.RatePerSecond, &p.RatePerMinute, &p.ContextWindowK, &p.ReasoningEffort, &p.IsDefault, &p.Priority, &p.PoolExclude, &p.SessionHeaderKey); err != nil {
+		p, err := scanProfileWithKey(rows)
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, &p)
+		out = append(out, p)
 	}
 	return out, rows.Err()
 }
@@ -82,13 +130,12 @@ func (d *DB) SetProfilePoolConfig(id int64, priority int, exclude bool) error {
 
 // ActiveProfile returns the default (active) profile with its api key, or nil.
 func (d *DB) ActiveProfile() (*LLMProfile, error) {
-	var p LLMProfile
-	err := d.QueryRow(`SELECT id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,COALESCE(priority,0),COALESCE(pool_exclude,false),COALESCE(session_header_key,'') FROM llm_profiles WHERE is_default LIMIT 1`).
-		Scan(&p.ID, &p.Name, &p.Format, &p.BaseURL, &p.Proxy, &p.Model, &p.APIKey, &p.RatePerSecond, &p.RatePerMinute, &p.ContextWindowK, &p.ReasoningEffort, &p.IsDefault, &p.Priority, &p.PoolExclude, &p.SessionHeaderKey)
+	row := d.QueryRow(`SELECT ` + profileColsWithKey + ` FROM llm_profiles WHERE is_default LIMIT 1`)
+	p, err := scanProfileWithKey(row)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
-	return &p, err
+	return p, err
 }
 
 // ReportRoleProfile returns the LLM profile bound to the 报告富化/report role (setting
@@ -107,36 +154,75 @@ func (d *DB) ReportRoleProfile() (*LLMProfile, error) {
 // ProfileByID returns one profile with its api key by id, or nil if not found.
 // Used to run a task on a specific (non-default) LLM profile.
 func (d *DB) ProfileByID(id int64) (*LLMProfile, error) {
-	var p LLMProfile
-	err := d.QueryRow(`SELECT id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,COALESCE(priority,0),COALESCE(pool_exclude,false),COALESCE(session_header_key,'') FROM llm_profiles WHERE id=$1`, id).
-		Scan(&p.ID, &p.Name, &p.Format, &p.BaseURL, &p.Proxy, &p.Model, &p.APIKey, &p.RatePerSecond, &p.RatePerMinute, &p.ContextWindowK, &p.ReasoningEffort, &p.IsDefault, &p.Priority, &p.PoolExclude, &p.SessionHeaderKey)
+	row := d.QueryRow(`SELECT `+profileColsWithKey+` FROM llm_profiles WHERE id=$1`, id)
+	p, err := scanProfileWithKey(row)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
-	return &p, err
+	return p, err
 }
 
 // SaveProfile inserts (id==0) or updates a profile. Empty apiKey on update keeps existing.
+//
+// CustomHeaders follows the PATCH convention: nil means "the caller did not provide
+// this field", so an update keeps the stored value (old clients/scripts that PUT a
+// profile without custom_headers must not silently wipe it). A non-nil empty map
+// means "explicitly clear". On insert nil and empty are equivalent.
 func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
 	hint := p.APIKeyHint
 	if len(p.APIKey) >= 4 {
 		hint = "…" + p.APIKey[len(p.APIKey)-4:]
 	}
+	if p.ID != 0 && p.CustomHeaders == nil {
+		if cur, err := d.ProfileByID(p.ID); err == nil && cur != nil {
+			p.CustomHeaders = cur.CustomHeaders
+		}
+	}
+	headers := marshalCustomHeaders(p.CustomHeaders)
 	if p.ID == 0 {
 		var id int64
-		err := d.QueryRow(`INSERT INTO llm_profiles(name,format,base_url,proxy,model,api_key,api_key_hint,rate_per_second,rate_per_minute,context_window_k,reasoning_effort,session_header_key)
-VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$10,$11,$12) RETURNING id`,
-			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.SessionHeaderKey).Scan(&id)
+		err := d.QueryRow(`INSERT INTO llm_profiles(name,format,base_url,proxy,model,api_key,api_key_hint,rate_per_second,rate_per_minute,context_window_k,reasoning_effort,session_header_key,thinking_type,streaming,max_tokens,max_tokens_field,custom_headers)
+VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb) RETURNING id`,
+			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.SessionHeaderKey, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, headers).Scan(&id)
 		return id, err
 	}
 	if p.APIKey == "" {
-		_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,rate_per_second=$6,rate_per_minute=$7,context_window_k=$8,reasoning_effort=$9,session_header_key=$10 WHERE id=$11`,
-			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.SessionHeaderKey, p.ID)
+		_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,rate_per_second=$6,rate_per_minute=$7,context_window_k=$8,reasoning_effort=$9,session_header_key=$10,thinking_type=$11,streaming=$12,max_tokens=$13,max_tokens_field=$14,custom_headers=$15::jsonb WHERE id=$16`,
+			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.SessionHeaderKey, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, headers, p.ID)
 		return p.ID, err
 	}
-	_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=$6,api_key_hint=$7,rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,session_header_key=$12 WHERE id=$13`,
-		p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.SessionHeaderKey, p.ID)
+	_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=$6,api_key_hint=$7,rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,session_header_key=$12,thinking_type=$13,streaming=$14,max_tokens=$15,max_tokens_field=$16,custom_headers=$17::jsonb WHERE id=$18`,
+		p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.SessionHeaderKey, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, headers, p.ID)
 	return p.ID, err
+}
+
+// marshalCustomHeaders renders the header map as the JSON text bound to the JSONB
+// column. nil / empty both render as "{}" so the column is never NULL.
+func marshalCustomHeaders(h map[string]string) string {
+	if len(h) == 0 {
+		return "{}"
+	}
+	b, err := json.Marshal(h)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
+// parseCustomHeaders reads the JSONB column back. An empty object yields nil so the
+// field stays absent in API responses (json:"...,omitempty") instead of "custom_headers":{}.
+func parseCustomHeaders(raw string) map[string]string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var m map[string]string
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return nil
+	}
+	if len(m) == 0 {
+		return nil
+	}
+	return m
 }
 
 func (d *DB) DeleteProfile(id int64) error {
@@ -418,7 +504,13 @@ func (d *DB) ResetPromptToDefault(agentID int64, tmpl string) (int, error) {
 }
 
 // SavePrompt appends a new version and points current_prompt_id at it.
+// origin 由 by 推导：system（代码播种/重置）记为 seed，其余（ui 等）记为 user ——
+// 升级重播只会覆盖 seed 版本，用户手改过的永远保留。
 func (d *DB) SavePrompt(agentID int64, template, note, by string) (int, error) {
+	origin := "user"
+	if by == "system" {
+		origin = "seed"
+	}
 	tx, err := d.Begin()
 	if err != nil {
 		return 0, err
@@ -429,8 +521,8 @@ func (d *DB) SavePrompt(agentID int64, template, note, by string) (int, error) {
 		return 0, err
 	}
 	var pid int64
-	if err := tx.QueryRow(`INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by) VALUES ($1,$2,$3,NULLIF($4,''),NULLIF($5,'')) RETURNING id`,
-		agentID, ver, template, note, by).Scan(&pid); err != nil {
+	if err := tx.QueryRow(`INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by,origin) VALUES ($1,$2,$3,NULLIF($4,''),NULLIF($5,''),$6) RETURNING id`,
+		agentID, ver, template, note, by, origin).Scan(&pid); err != nil {
 		return 0, err
 	}
 	if _, err := tx.Exec(`UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, agentID); err != nil {
@@ -443,11 +535,38 @@ type PromptVersion struct {
 	Version   int       `json:"version"`
 	Template  string    `json:"template_text"`
 	Note      string    `json:"note,omitempty"`
+	Origin    string    `json:"origin,omitempty"`
+	UpdatedBy string    `json:"updated_by,omitempty"`
 	CreatedAt time.Time `json:"ts"`
 }
 
+// CurrentPromptOrigin 返回当前版本的来源（seed=代码播种/重置，user=界面手改）。
+func (d *DB) CurrentPromptOrigin(agentID int64) (string, error) {
+	var origin sql.NullString
+	err := d.QueryRow(`SELECT p.origin FROM agents a JOIN agent_prompts p ON p.id=a.current_prompt_id WHERE a.id=$1`, agentID).Scan(&origin)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return origin.String, err
+}
+
+// RestorePromptVersion 把 current_prompt_id 指向历史版本（回滚）。
+// 只认属于该 agent 的版本号，避免跨 agent 误指。
+func (d *DB) RestorePromptVersion(agentID int64, version int) error {
+	r, err := d.Exec(`UPDATE agents SET current_prompt_id=(
+		SELECT id FROM agent_prompts WHERE agent_id=$1 AND version=$2)
+		WHERE id=$1 AND EXISTS(SELECT 1 FROM agent_prompts WHERE agent_id=$1 AND version=$2)`, agentID, version)
+	if err != nil {
+		return err
+	}
+	if n, _ := r.RowsAffected(); n == 0 {
+		return fmt.Errorf("版本 v%d 不存在", version)
+	}
+	return nil
+}
+
 func (d *DB) ListPromptVersions(agentID int64) ([]PromptVersion, error) {
-	rows, err := d.Query(`SELECT version,template_text,COALESCE(note,''),created_at FROM agent_prompts WHERE agent_id=$1 ORDER BY version DESC`, agentID)
+	rows, err := d.Query(`SELECT version,template_text,COALESCE(note,''),COALESCE(origin,'user'),COALESCE(updated_by,''),created_at FROM agent_prompts WHERE agent_id=$1 ORDER BY version DESC`, agentID)
 	if err != nil {
 		return nil, err
 	}
@@ -455,7 +574,7 @@ func (d *DB) ListPromptVersions(agentID int64) ([]PromptVersion, error) {
 	out := []PromptVersion{}
 	for rows.Next() {
 		var v PromptVersion
-		if err := rows.Scan(&v.Version, &v.Template, &v.Note, &v.CreatedAt); err != nil {
+		if err := rows.Scan(&v.Version, &v.Template, &v.Note, &v.Origin, &v.UpdatedBy, &v.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, v)
@@ -477,7 +596,7 @@ type MCPServer struct {
 	Description    string          `json:"description,omitempty"`
 	TimeoutSeconds int             `json:"timeout_seconds"`
 	Enabled        bool            `json:"enabled"`
-	Status         string          `json:"status,omitempty"`      // '' | 'ok' | 'error'
+	Status         string          `json:"status,omitempty"` // '' | 'ok' | 'error'
 	StatusAt       *time.Time      `json:"status_at,omitempty"`
 	StatusError    string          `json:"status_error,omitempty"`
 	Tools          []string        `json:"tools,omitempty"` // cached tool names (mcp_tools_cache)
@@ -574,10 +693,16 @@ ON CONFLICT (server_id, tool_name) DO UPDATE SET description=EXCLUDED.descriptio
 
 func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
 	args, env, hdrs := string(m.Args), string(m.Env), string(m.Headers)
-	if args == "" { args = "[]" }
+	if args == "" {
+		args = "[]"
+	}
 	if m.ID == 0 {
-		if env == "" || env == "null" { env = "{}" }
-		if hdrs == "" || hdrs == "null" { hdrs = "{}" }
+		if env == "" || env == "null" {
+			env = "{}"
+		}
+		if hdrs == "" || hdrs == "null" {
+			hdrs = "{}"
+		}
 		var id int64
 		err := d.QueryRow(`INSERT INTO mcp_servers(name,transport,command,args,env,headers,url,description,timeout_seconds,enabled)
 			VALUES ($1,$2,NULLIF($3,''),$4,$5,$6,NULLIF($7,''),$8,$9,$10) RETURNING id`,

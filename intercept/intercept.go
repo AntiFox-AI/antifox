@@ -342,7 +342,26 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	taskID, agentName := taskInfoFromCtx(ctx)
 	taskEmit := taskEmitFromCtx(ctx)
 
-	pendingID, err := i.db.CreateInterceptPending(ruleID, convID, taskID, agentName, toolName, input)
+	// The interceptor is shared by all runs. Resolve persisted source ownership
+	// instead of borrowing a caller's header or changing the shared database view.
+	spaceID := int64(1)
+	if convID != 0 {
+		if err := i.db.QueryRow(`SELECT space_id FROM conversations WHERE id=$1`, convID).Scan(&spaceID); err != nil {
+			return false
+		}
+	}
+	if taskID != "" {
+		var taskSpaceID int64
+		if err := i.db.QueryRow(`SELECT space_id FROM tasks WHERE id::text=$1 AND deleted_at IS NULL`, taskID).Scan(&taskSpaceID); err != nil {
+			return false
+		}
+		if convID != 0 && taskSpaceID != spaceID {
+			return false
+		}
+		spaceID = taskSpaceID
+	}
+	pg := i.db.ForSpace(spaceID)
+	pendingID, err := pg.CreateInterceptPending(ruleID, convID, taskID, agentName, toolName, input)
 	if err != nil {
 		return false
 	}
@@ -360,7 +379,7 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 
 	if convID != 0 {
 		// Chat session: write inline card to the conversation stream.
-		_, _ = i.db.AppendConvActivity(convID, activity)
+		_, _ = pg.AppendConvActivity(convID, activity)
 	} else if taskEmit != nil {
 		// Task worker: emit to the exploration activity stream so it appears
 		// inline in the session transcript (the emit fn stamps NodeID + Worker).

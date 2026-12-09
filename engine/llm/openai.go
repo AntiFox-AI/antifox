@@ -44,16 +44,17 @@ type oaThinking struct {
 }
 
 type oaReq struct {
-	Model           string        `json:"model"`
-	Messages        []oaMessage   `json:"messages"`
-	Tools           []oaTool      `json:"tools,omitempty"`
-	MaxTokens       int           `json:"max_tokens,omitempty"`
-	Temperature     *float64      `json:"temperature,omitempty"`
-	Stop            []string      `json:"stop,omitempty"`
-	Thinking        *oaThinking   `json:"thinking,omitempty"`
-	ReasoningEffort string        `json:"reasoning_effort,omitempty"`
-	Stream          bool          `json:"stream"`
-	StreamOptions   *oaStreamOpts `json:"stream_options,omitempty"`
+	Model               string        `json:"model"`
+	Messages            []oaMessage   `json:"messages"`
+	Tools               []oaTool      `json:"tools,omitempty"`
+	MaxTokens           int           `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int           `json:"max_completion_tokens,omitempty"`
+	Temperature         *float64      `json:"temperature,omitempty"`
+	Stop                []string      `json:"stop,omitempty"`
+	Thinking            *oaThinking   `json:"thinking,omitempty"`
+	ReasoningEffort     string        `json:"reasoning_effort,omitempty"`
+	Stream              bool          `json:"stream"`
+	StreamOptions       *oaStreamOpts `json:"stream_options,omitempty"`
 }
 
 type oaStreamOpts struct {
@@ -145,10 +146,18 @@ func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, 
 	body := oaReq{
 		Model:       p.cfg.Model,
 		Messages:    toOpenAIMessages(joinSystem(req.System), req.Messages),
-		MaxTokens:   req.MaxTokens,
 		Temperature: req.Temperature,
 		Stop:        req.Stop,
 		Stream:      stream,
+	}
+	// 输出上限的字段名可配：o 系列/gpt-5 要求 max_completion_tokens（预算含思考 token），
+	// 其余网关用 max_tokens。两者都 omitempty，只会出现一个。
+	if req.MaxTokens > 0 {
+		if p.cfg.MaxTokensField == "max_completion_tokens" {
+			body.MaxCompletionTokens = req.MaxTokens
+		} else {
+			body.MaxTokens = req.MaxTokens
+		}
 	}
 	// stream_options.include_usage is a streaming-only field; some gateways reject
 	// it on a non-streaming request, so send it only when streaming.
@@ -207,6 +216,7 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 				// 406 "Could not satisfy the request Accept header." — even for a
 				// stream:true request. Offer SSE first, JSON as an acceptable fallback.
 				r.Header.Set("accept", "text/event-stream, application/json")
+				ApplyCustomHeaders(r, p.cfg.CustomHeaders)
 			}, "openai")
 			if err != nil {
 				yield(StreamEvent{}, err)
@@ -218,7 +228,7 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 			// event was yielded — a retry only happens when nothing was, so the
 			// consumer never sees duplicated content across attempts.
 			scan := newSSEScanner(resp.Body)
-			started := map[int]bool{}
+			tools := newOpenAIToolStream()
 			var stopReason string
 			var usage Usage
 			emitted := false
@@ -240,7 +250,7 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 				if data == "[DONE]" {
 					break
 				}
-				evs, sr, u, ok := parseOpenAIFrame(data, started)
+				evs, sr, u, ok := parseOpenAIFrame(data, tools)
 				if sr != "" {
 					stopReason = sr
 				}
@@ -266,6 +276,12 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 			if streamErr != nil {
 				yield(StreamEvent{}, streamErr)
 				return
+			}
+			for _, ev := range tools.flush() {
+				emitted = true
+				if !yield(ev, nil) {
+					return
+				}
 			}
 			// Empty completion: re-request a few times before surfacing it. Safe
 			// to retry because nothing was yielded downstream this attempt.
@@ -300,6 +316,7 @@ func (p *openaiProvider) Complete(ctx context.Context, req CompletionRequest) (M
 			r.Header.Set("content-type", "application/json")
 			r.Header.Set("authorization", "Bearer "+p.cfg.APIKey)
 			r.Header.Set("accept", "application/json")
+			ApplyCustomHeaders(r, p.cfg.CustomHeaders)
 		}, "openai")
 		if err != nil {
 			return Message{}, "", Usage{}, err
@@ -419,7 +436,87 @@ func pickReasoning(fields ...string) string {
 	return ""
 }
 
-func parseOpenAIFrame(data string, started map[int]bool) (evs []StreamEvent, stopReason string, usage Usage, hasUsage bool) {
+// openAIToolStream tracks OpenAI streaming tool_calls by delta.index.
+//
+// 为什么不能用 started[index]bool 直接发射：
+//  1. 某些网关会把 id 和 function.name 拆在两个分片里发（先到 id、后到 name），
+//     第一片就标记 started=true 会永久发出 ToolName="" 并丢掉第二片的真实工具名；
+//  2. 并行多个 tool_calls 时，不同 index 的 arguments 可能交错到达，而下游
+//     Accumulator/harness 按到达顺序把 SEToolInputJSON 拼到最后一个工具上，交错会串台。
+//
+// 策略：首个工具（order[0]）拿到 name 后立即流式直出，其余 index 按各自 slot 独立缓存并在
+// 流结束前按 order 依次 flush，既保住单工具流式零延迟，又彻底消除空工具名和并行参数串台。
+type openAIToolStream struct {
+	active int
+	order  []int
+	slots  map[int]*openAIToolSlot
+}
+
+type openAIToolSlot struct {
+	id      string
+	name    string
+	args    strings.Builder
+	started bool
+}
+
+func newOpenAIToolStream() *openAIToolStream {
+	return &openAIToolStream{active: -1, slots: map[int]*openAIToolSlot{}}
+}
+
+func (s *openAIToolStream) feed(tc oaToolCall) (evs []StreamEvent) {
+	slot, ok := s.slots[tc.Index]
+	if !ok {
+		slot = &openAIToolSlot{}
+		s.slots[tc.Index] = slot
+		s.order = append(s.order, tc.Index)
+	}
+	if slot.id == "" && tc.ID != "" {
+		slot.id = tc.ID
+	}
+	if slot.name == "" && tc.Function.Name != "" {
+		slot.name = tc.Function.Name
+	}
+	if slot.started {
+		if tc.Function.Arguments != "" {
+			evs = append(evs, StreamEvent{Type: SEToolInputJSON, Text: tc.Function.Arguments})
+		}
+		return evs
+	}
+	if tc.Function.Arguments != "" {
+		slot.args.WriteString(tc.Function.Arguments)
+	}
+	if s.active == -1 && len(s.order) > 0 && tc.Index == s.order[0] && slot.name != "" {
+		s.active = tc.Index
+		slot.started = true
+		evs = append(evs, StreamEvent{Type: SEToolUseStart, ToolID: slot.id, ToolName: slot.name})
+		if slot.args.Len() > 0 {
+			evs = append(evs, StreamEvent{Type: SEToolInputJSON, Text: slot.args.String()})
+			slot.args.Reset()
+		}
+	}
+	return evs
+}
+
+func (s *openAIToolStream) flush() (evs []StreamEvent) {
+	for _, idx := range s.order {
+		slot := s.slots[idx]
+		if slot.started {
+			continue
+		}
+		if slot.id == "" && slot.name == "" && slot.args.Len() == 0 {
+			continue
+		}
+		slot.started = true
+		evs = append(evs, StreamEvent{Type: SEToolUseStart, ToolID: slot.id, ToolName: slot.name})
+		if slot.args.Len() > 0 {
+			evs = append(evs, StreamEvent{Type: SEToolInputJSON, Text: slot.args.String()})
+			slot.args.Reset()
+		}
+	}
+	return evs
+}
+
+func parseOpenAIFrame(data string, tools *openAIToolStream) (evs []StreamEvent, stopReason string, usage Usage, hasUsage bool) {
 	var f struct {
 		Choices []struct {
 			Delta struct {
@@ -462,13 +559,7 @@ func parseOpenAIFrame(data string, started map[int]bool) (evs []StreamEvent, sto
 		evs = append(evs, StreamEvent{Type: SETextDelta, Text: ch.Delta.Refusal})
 	}
 	for _, tc := range ch.Delta.ToolCalls {
-		if !started[tc.Index] && (tc.ID != "" || tc.Function.Name != "") {
-			started[tc.Index] = true
-			evs = append(evs, StreamEvent{Type: SEToolUseStart, ToolID: tc.ID, ToolName: tc.Function.Name})
-		}
-		if tc.Function.Arguments != "" {
-			evs = append(evs, StreamEvent{Type: SEToolInputJSON, Text: tc.Function.Arguments})
-		}
+		evs = append(evs, tools.feed(tc)...)
 	}
 	if ch.FinishReason != "" {
 		stopReason = mapOpenAIFinish(ch.FinishReason)

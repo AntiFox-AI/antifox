@@ -9,6 +9,7 @@ import (
 // rows) with its profile + created_at, used to merge conversation usage into the
 // dashboard's per-profile / daily token stats (which otherwise cover only tasks).
 type ConvTokenSummary struct {
+	SpaceID          int64  `json:"space_id"`
 	LLMProfileID     *int64 `json:"llm_profile_id"`
 	CreatedAt        string `json:"created_at"`
 	InputTokens      int    `json:"input_tokens"`
@@ -21,12 +22,13 @@ type ConvTokenSummary struct {
 // result-row token usage (0 for conversations with no completed run yet).
 func (d *DB) ConversationTokenSummaries() ([]ConvTokenSummary, error) {
 	rows, err := d.Query(`
-SELECT c.llm_profile_id, c.created_at::text,
+SELECT c.space_id, c.llm_profile_id, c.created_at::text,
        COALESCE(sum(ca.input_tokens),0), COALESCE(sum(ca.output_tokens),0),
        COALESCE(sum(ca.cache_read_tokens),0), COALESCE(sum(ca.cache_write_tokens),0)
 FROM conversations c
 LEFT JOIN conversation_activities ca ON ca.conversation_id = c.id AND ca.kind = 'result'
-GROUP BY c.id`)
+WHERE c.space_id=$1
+GROUP BY c.id`, d.SpaceID())
 	if err != nil {
 		return nil, err
 	}
@@ -35,7 +37,7 @@ GROUP BY c.id`)
 	for rows.Next() {
 		var s ConvTokenSummary
 		var pid sql.NullInt64
-		if err := rows.Scan(&pid, &s.CreatedAt, &s.InputTokens, &s.OutputTokens, &s.CacheReadTokens, &s.CacheWriteTokens); err != nil {
+		if err := rows.Scan(&s.SpaceID, &pid, &s.CreatedAt, &s.InputTokens, &s.OutputTokens, &s.CacheReadTokens, &s.CacheWriteTokens); err != nil {
 			return nil, err
 		}
 		if pid.Valid {
@@ -50,6 +52,7 @@ GROUP BY c.id`)
 // Conversation is one ChatGPT-style chat thread bound to an agent key. It lives
 // independent of the pentest exploration graph — see schema.sql §I.
 type Conversation struct {
+	SpaceID      int64     `json:"space_id"`
 	ID           int64     `json:"id"`
 	AgentKey     string    `json:"agent_key"`
 	Title        string    `json:"title"`
@@ -58,11 +61,11 @@ type Conversation struct {
 	UpdatedAt    time.Time `json:"updated_at"`
 }
 
-const convCols = `id, agent_key, title, llm_profile_id, created_at, updated_at`
+const convCols = `id, space_id, agent_key, title, llm_profile_id, created_at, updated_at`
 
 func scanConv(row interface{ Scan(...any) error }) (Conversation, error) {
 	var c Conversation
-	err := row.Scan(&c.ID, &c.AgentKey, &c.Title, &c.LLMProfileID, &c.CreatedAt, &c.UpdatedAt)
+	err := row.Scan(&c.ID, &c.SpaceID, &c.AgentKey, &c.Title, &c.LLMProfileID, &c.CreatedAt, &c.UpdatedAt)
 	return c, err
 }
 
@@ -70,8 +73,8 @@ func scanConv(row interface{ Scan(...any) error }) (Conversation, error) {
 // llmProfileID may be nil to use the globally active profile.
 func (d *DB) CreateConversation(agentKey, title string, llmProfileID *int64) (*Conversation, error) {
 	c, err := scanConv(d.QueryRow(`
-INSERT INTO conversations(agent_key, title, llm_profile_id) VALUES ($1, $2, $3)
-RETURNING `+convCols, agentKey, title, llmProfileID))
+INSERT INTO conversations(agent_key, title, llm_profile_id, space_id) VALUES ($1, $2, $3, $4)
+RETURNING `+convCols, agentKey, title, llmProfileID, d.SpaceID()))
 	if err != nil {
 		return nil, err
 	}
@@ -80,13 +83,13 @@ RETURNING `+convCols, agentKey, title, llmProfileID))
 
 // UpdateConversationProfile sets (or clears) the LLM profile override for a conversation.
 func (d *DB) UpdateConversationProfile(id int64, llmProfileID *int64) error {
-	_, err := d.Exec(`UPDATE conversations SET llm_profile_id=$2 WHERE id=$1`, id, llmProfileID)
+	_, err := d.Exec(`UPDATE conversations SET llm_profile_id=$2 WHERE id=$1 AND space_id=$3`, id, llmProfileID, d.SpaceID())
 	return err
 }
 
 // ListConversations returns all threads, most-recently-updated first.
 func (d *DB) ListConversations() ([]*Conversation, error) {
-	rows, err := d.Query(`SELECT ` + convCols + ` FROM conversations ORDER BY updated_at DESC`)
+	rows, err := d.Query(`SELECT `+convCols+` FROM conversations WHERE space_id=$1 ORDER BY updated_at DESC`, d.SpaceID())
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +107,7 @@ func (d *DB) ListConversations() ([]*Conversation, error) {
 
 // GetConversation returns one thread (nil, nil if absent).
 func (d *DB) GetConversation(id int64) (*Conversation, error) {
-	c, err := scanConv(d.QueryRow(`SELECT `+convCols+` FROM conversations WHERE id=$1`, id))
+	c, err := scanConv(d.QueryRow(`SELECT `+convCols+` FROM conversations WHERE id=$1 AND space_id=$2`, id, d.SpaceID()))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -116,19 +119,19 @@ func (d *DB) GetConversation(id int64) (*Conversation, error) {
 
 // RenameConversation sets a thread's title.
 func (d *DB) RenameConversation(id int64, title string) error {
-	_, err := d.Exec(`UPDATE conversations SET title=$2 WHERE id=$1`, id, title)
+	_, err := d.Exec(`UPDATE conversations SET title=$2 WHERE id=$1 AND space_id=$3`, id, title, d.SpaceID())
 	return err
 }
 
 // TouchConversation bumps updated_at so the thread floats to the top of the list.
 func (d *DB) TouchConversation(id int64) error {
-	_, err := d.Exec(`UPDATE conversations SET updated_at=now() WHERE id=$1`, id)
+	_, err := d.Exec(`UPDATE conversations SET updated_at=now() WHERE id=$1 AND space_id=$2`, id, d.SpaceID())
 	return err
 }
 
 // DeleteConversation removes a thread; its activities cascade via FK.
 func (d *DB) DeleteConversation(id int64) error {
-	_, err := d.Exec(`DELETE FROM conversations WHERE id=$1`, id)
+	_, err := d.Exec(`DELETE FROM conversations WHERE id=$1 AND space_id=$2`, id, d.SpaceID())
 	return err
 }
 
@@ -139,9 +142,10 @@ func (d *DB) AppendConvActivity(convID int64, a Activity) (int64, error) {
 	var id int64
 	err := d.QueryRow(`
 INSERT INTO conversation_activities(conversation_id, worker, kind, tool, tool_use_id, is_error, summary, detail, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
-VALUES ($1,NULLIF($2,''),NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,NULLIF($7,''),NULLIF($8,''),$9,$10,$11,$12)
+SELECT id,NULLIF($2,''),NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6::boolean,NULLIF($7,''),NULLIF($8,''),$9::int,$10::int,$11::int,$12::int
+ FROM conversations WHERE id=$1 AND space_id=$13
 RETURNING id`, convID, utf8Clean(a.Worker), utf8Clean(a.Kind), utf8Clean(a.Tool), utf8Clean(a.ToolUseID), a.IsError,
-		utf8Clean(a.Summary), utf8Clean(a.Detail), a.InputTokens, a.OutputTokens, a.CacheReadTokens, a.CacheWriteTokens).Scan(&id)
+		utf8Clean(a.Summary), utf8Clean(a.Detail), a.InputTokens, a.OutputTokens, a.CacheReadTokens, a.CacheWriteTokens, d.SpaceID()).Scan(&id)
 	return id, err
 }
 
@@ -153,7 +157,7 @@ func (d *DB) ConvActivityList(convID, sinceID int64, limit int) ([]Activity, int
 	}
 	const cols = `id, COALESCE(worker,''), COALESCE(kind,''), COALESCE(tool,''), COALESCE(tool_use_id,''), is_error, COALESCE(summary,''), created_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens`
 	rows, err := d.Query(`SELECT `+cols+`
-FROM conversation_activities WHERE conversation_id=$1 AND id>$2 ORDER BY id LIMIT $3`, convID, sinceID, limit)
+FROM conversation_activities WHERE conversation_id=(SELECT id FROM conversations WHERE id=$1 AND space_id=$4) AND id>$2 ORDER BY id LIMIT $3`, convID, sinceID, limit, d.SpaceID())
 	if err != nil {
 		return nil, sinceID, err
 	}
@@ -177,7 +181,7 @@ FROM conversation_activities WHERE conversation_id=$1 AND id>$2 ORDER BY id LIMI
 // ConvActivityDetail lazily returns the full detail blob for one step.
 func (d *DB) ConvActivityDetail(convID, id int64) (string, error) {
 	var s sql.NullString
-	err := d.QueryRow(`SELECT detail FROM conversation_activities WHERE id=$1 AND conversation_id=$2`, id, convID).Scan(&s)
+	err := d.QueryRow(`SELECT detail FROM conversation_activities WHERE id=$1 AND conversation_id=(SELECT id FROM conversations WHERE id=$2 AND space_id=$3)`, id, convID, d.SpaceID()).Scan(&s)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}

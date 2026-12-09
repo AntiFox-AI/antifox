@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -132,6 +133,12 @@ func (d *DB) DecideInterceptPending(id int64, status string) error {
 	return err
 }
 
+// DecideInterceptPendingForSpace updates only a pending record visible in this space.
+func (d *DB) DecideInterceptPendingForSpace(id int64, status string) error {
+	_, err := d.Exec(`UPDATE intercept_pending ip SET status=$2, decided_at=NOW() WHERE ip.id=$1 AND `+interceptSpacePredicate("ip", d.SpaceID()), id, status)
+	return err
+}
+
 const interceptPendingCols = `id, rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, status, decided_at, created_at`
 
 func scanInterceptPending(s interface{ Scan(...any) error }, p *InterceptPending) error {
@@ -141,7 +148,7 @@ func scanInterceptPending(s interface{ Scan(...any) error }, p *InterceptPending
 
 // ListPendingIntercepts returns all unresolved approval requests, newest first.
 func (d *DB) ListPendingIntercepts() ([]InterceptPending, error) {
-	rows, err := d.Query(`SELECT ` + interceptPendingCols + ` FROM intercept_pending WHERE status='pending' ORDER BY created_at DESC`)
+	rows, err := d.Query(`SELECT ` + interceptPendingCols + ` FROM intercept_pending ip WHERE ip.status='pending' AND ` + interceptSpacePredicate("ip", d.SpaceID()) + ` ORDER BY ip.created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -161,7 +168,7 @@ func (d *DB) ListPendingIntercepts() ([]InterceptPending, error) {
 func (d *DB) GetInterceptPending(id int64) (*InterceptPending, error) {
 	var p InterceptPending
 	err := scanInterceptPending(
-		d.QueryRow(`SELECT `+interceptPendingCols+` FROM intercept_pending WHERE id=$1`, id),
+		d.QueryRow(`SELECT `+interceptPendingCols+` FROM intercept_pending ip WHERE ip.id=$1 AND `+interceptSpacePredicate("ip", d.SpaceID()), id),
 		&p,
 	)
 	if err == sql.ErrNoRows {
@@ -186,6 +193,16 @@ func scanInterceptApprovalRow(rows interface{ Scan(...any) error }, r *Intercept
 	)
 }
 
+// Every supplied source must belong to the current space. Mixed-space legacy
+// rows remain hidden rather than disclosing either source's title or tool input.
+// Source-less platform runs retain their historical default-space visibility.
+func interceptSpacePredicate(alias string, spaceID int64) string {
+	return fmt.Sprintf(`((%[1]s.conversation_id IS NULL AND %[1]s.task_id IS NULL AND %[2]d=1)
+ OR ((%[1]s.conversation_id IS NOT NULL OR %[1]s.task_id IS NOT NULL)
+ AND (%[1]s.conversation_id IS NULL OR EXISTS (SELECT 1 FROM conversations c_scope WHERE c_scope.id=%[1]s.conversation_id AND c_scope.space_id=%[2]d))
+ AND (%[1]s.task_id IS NULL OR EXISTS (SELECT 1 FROM tasks t_scope WHERE t_scope.id::text=%[1]s.task_id AND t_scope.space_id=%[2]d))))`, alias, spaceID)
+}
+
 const approvalRowSelect = `
 SELECT ip.id, ip.rule_id, ip.conversation_id, ip.task_id, ip.agent_name,
        ip.tool_name, ip.tool_input, ip.status, ip.decided_at, ip.created_at,
@@ -199,7 +216,7 @@ LEFT JOIN intercept_rules ir ON ir.id = ip.rule_id`
 // ListAllIntercepts returns up to limit intercept_pending rows (newest first)
 // joined with conversation and rule info.
 func (d *DB) ListAllIntercepts(limit int) ([]InterceptApprovalRow, error) {
-	rows, err := d.Query(approvalRowSelect+` ORDER BY ip.created_at DESC LIMIT $1`, limit)
+	rows, err := d.Query(approvalRowSelect+` WHERE `+interceptSpacePredicate("ip", d.SpaceID())+` ORDER BY ip.created_at DESC LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -217,7 +234,7 @@ func (d *DB) ListAllIntercepts(limit int) ([]InterceptApprovalRow, error) {
 
 // ListTaskIntercepts returns all intercept_pending rows for a specific task (newest first).
 func (d *DB) ListTaskIntercepts(taskID string) ([]InterceptApprovalRow, error) {
-	rows, err := d.Query(approvalRowSelect+` WHERE ip.task_id=$1 ORDER BY ip.created_at DESC`, taskID)
+	rows, err := d.Query(approvalRowSelect+` WHERE ip.task_id=$1 AND `+interceptSpacePredicate("ip", d.SpaceID())+` ORDER BY ip.created_at DESC`, taskID)
 	if err != nil {
 		return nil, err
 	}

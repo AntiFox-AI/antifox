@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	actool "antifox/engine/tool"
 )
 
 func TestRenderTemplateCommand(t *testing.T) {
@@ -174,5 +176,41 @@ func TestClipOutput(t *testing.T) {
 	short := "ok"
 	if clipOutput(short, nil) != short {
 		t.Fatal("clipOutput should pass short output through")
+	}
+}
+
+// runCommandTool 必须按 exec.timeout_ms 同步返回，不得在 tc.Tasks != nil 时被 Bash
+// 默认 120s 自动转后台或把 timeout_ms 丢掉。
+func TestRunCommandToolRespectsTimeoutAndSyncReturn(t *testing.T) {
+	mgr, err := actool.NewManager("test-custom-cmd-" + t.Name())
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.KillAll()
+
+	tc := &actool.ToolContext{WorkingDir: t.TempDir(), Tasks: mgr}
+	execRaw, _ := json.Marshal(map[string]any{
+		"command":    "echo got={arg}",
+		"timeout_ms": 900000,
+	})
+	res, err := (&Server{}).runCommandTool(context.Background(), execRaw, map[string]any{"arg": "42"}, tc)
+	if err != nil {
+		t.Fatalf("runCommandTool: %v", err)
+	}
+	if res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "got=42") {
+		t.Fatalf("期望拿到同步渲染结果 got=42，实际: %+v", res)
+	}
+
+	// 验证 exec.timeout_ms 真的生效（150ms 即时超时，而不是回退成 120s）
+	execShort, _ := json.Marshal(map[string]any{
+		"command":    "sleep 2",
+		"timeout_ms": 150,
+	})
+	res2, err := (&Server{}).runCommandTool(context.Background(), execShort, nil, tc)
+	if err != nil {
+		t.Fatalf("runCommandTool timeout: %v", err)
+	}
+	if !res2.IsError || !strings.Contains(res2.Content[0].Text, "timed out") {
+		t.Fatalf("期望按 exec.timeout_ms=150ms 超时报错（而非转后台），实际: %+v", res2)
 	}
 }

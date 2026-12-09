@@ -1,0 +1,25 @@
+// nav 项 → 所需读权限（无映射的项始终显示）。侧栏与右侧功能栏共用同一张表，
+// 避免两处权限口径漂移。
+export const NAV_PERM: Record<string, string> = {
+  dashboard: "dashboard:read",
+  chat: "task:read",
+  tasks: "task:read",
+  findings: "finding:read",
+  traffic: "traffic:read",
+  assets: "asset:read",
+  subscriptions: "asset:read",
+  xscan: "asset:read",
+  research: "task:read",
+  llm: "llm:read",
+  agents: "agent:read",
+  mcp: "mcp:read",
+  skills: "skill:read",
+  tools: "tool:read",
+  intercept: "intercept:read",
+  approvals: "intercept:read",
+  rbac: "rbac:read",
+  reports: "report:read",
+  knowledge: "knowledge:read",
+  logs: "log:read",
+  settings: "config:read",
+};

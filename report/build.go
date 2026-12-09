@@ -23,7 +23,7 @@ import (
 // touched (they're legitimate vuln content, no antifox-data marker / not /var/folders).
 var (
 	reAntiFoxDataPath = regexp.MustCompile(`/[^\s，、；;）")']*antifox[^\s，、；;）")']*data[^\s，、；;）")']*`)
-	reVarFolders     = regexp.MustCompile(`(?:/private)?/var/folders/[^\s，、；;）")']+`)
+	reVarFolders      = regexp.MustCompile(`(?:/private)?/var/folders/[^\s，、；;）")']+`)
 )
 
 // redactInternalPaths collapses the platform's own absolute scratch paths to a bare
@@ -50,7 +50,7 @@ func redactLines(in []string, dataDir string) []string {
 
 // FindingInput is one confirmed finding, flattened from a graph node.
 type FindingInput struct {
-	NodeID     int64  // exploration 节点 id：用于加载该漏洞的证据截图(finding_evidence)
+	NodeID     int64 // exploration 节点 id：用于加载该漏洞的证据截图(finding_evidence)
 	VulnClass  string
 	Severity   string // high|medium|low|critical|info
 	Summary    string
@@ -68,7 +68,7 @@ type FindingInput struct {
 	// fall back to AI-reconstructed test_process / PoC.
 	Reproduction json.RawMessage
 	CreatedAt    time.Time
-	Enrichment *Enrichment // pre-loaded persisted enrichment; when set the AI call is skipped
+	Enrichment   *Enrichment // pre-loaded persisted enrichment; when set the AI call is skipped
 }
 
 // Reproduction is the structured 复现过程 captured in-situ by the agent (mirrors the
@@ -117,6 +117,10 @@ type GenInput struct {
 	AssetCounts   map[string]int
 	SkillDir      string // platform skill root; enables editable report-generation skill
 	DataDir       string // platform data dir; used to redact internal scratch paths from client reports
+	// IncludeUnverified 由报告查询参数 include_unverified=true 设置。
+	// 默认 false：只把 evidence_level=machine_verified 的 finding 放进交付报告。
+	// text_only 的 finding 仍保留在系统漏洞页/库里（等待补证），但不冒充已验证漏洞交付客户。
+	IncludeUnverified bool
 }
 
 // BuildDoc assembles the report JSON: skeleton defaults + AI-written narrative
@@ -420,6 +424,7 @@ func worstSeverityAll(fs []FindingInput) string {
 	}
 	return worst
 }
+
 // ---- text utils ----
 
 func defaultStr(v, d string) string {

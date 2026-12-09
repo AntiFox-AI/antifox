@@ -12,9 +12,9 @@ import (
 	"sync"
 	"time"
 
-	actool "antifox/engine/tool"
 	"antifox/agent"
 	pgdb "antifox/db"
+	actool "antifox/engine/tool"
 	"antifox/enrich"
 	"antifox/guard"
 	"antifox/intercept"
@@ -26,6 +26,7 @@ import (
 // is the exploration the task owns.
 type Task struct {
 	ID           string `json:"id"`
+	SpaceID      int64  `json:"space_id"`
 	ExpID        int64  `json:"exploration_id"`
 	Name         string `json:"name"` // 简短任务名/目标；空=回退 #id·描述
 	Description  string `json:"description"`
@@ -55,12 +56,13 @@ type Task struct {
 // Manager owns the PostgreSQL data source (asset graph + every task's exploration
 // graph + config) and the in-memory set of task handles.
 type Manager struct {
-	dir         string
-	pg          *pgdb.DB
-	assets      *pgdb.AssetStore
-	traffic     *traffic.Traffic    // process-wide recording proxy (may be nil)
-	enrich      *enrich.Engine      // engine-side asset auto-completion (DNS/HTTP)
-	interceptor *intercept.Interceptor // user-configured tool-call interception rules
+	dir          string
+	pg           *pgdb.DB
+	assets       *pgdb.AssetStore
+	traffic      *traffic.Traffic       // process-wide recording proxy (may be nil)
+	enrichSpaces sync.Map               // spaceID -> *enrich.Engine
+	enrich       *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
+	interceptor  *intercept.Interceptor // user-configured tool-call interception rules
 
 	mu        sync.RWMutex
 	tasks     map[string]*Task
@@ -520,6 +522,7 @@ func (m *Manager) ProxyCACert() string {
 }
 
 func (m *Manager) Close() error {
+	m.enrichSpaces.Range(func(_, v any) bool { v.(*enrich.Engine).Close(); return true })
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.traffic != nil {
@@ -542,7 +545,7 @@ func unixOrZero(t *time.Time) int64 {
 
 func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Interceptor) *Task {
 	return &Task{
-		ID: strconv.FormatInt(pt.ID, 10), ExpID: pt.ExplorationID,
+		ID: strconv.FormatInt(pt.ID, 10), ExpID: pt.ExplorationID, SpaceID: pt.SpaceID,
 		Name:        pt.Name,
 		Description: pt.Description, Goal: pt.Goal, CreatedAt: pt.CreatedAt.Unix(), Paused: pt.Paused,
 		CompletedAt: unixOrZero(pt.CompletedAt), Status: pt.Status, ParentRef: pt.ParentRef,
@@ -556,41 +559,58 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 // CreateTask creates a task + its exploration and makes it active.
 // timeoutSeconds is the task-level wall-clock budget (0 = 不限时).
 func (m *Manager) CreateTask(name, description, goal, egress string, llmProfileID *int64, timeoutSeconds int) (*Task, error) {
-	pt, err := m.pg.CreateTask(name, description, goal, egress, llmProfileID, timeoutSeconds)
+	return m.CreateTaskInSpace(1, name, description, goal, egress, llmProfileID, timeoutSeconds)
+}
+
+func (m *Manager) CreateTaskInSpace(spaceID int64, name, description, goal, egress string, llmProfileID *int64, timeoutSeconds int) (*Task, error) {
+	pg := m.pg.ForSpace(spaceID)
+	pt, err := pg.CreateTask(name, description, goal, egress, llmProfileID, timeoutSeconds)
 	if err != nil {
 		return nil, err
 	}
-	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+	t := taskFromPG(pt, m.pg.ForSpace(pt.SpaceID).Exploration(pt.ExplorationID), m.interceptor)
 	m.mu.Lock()
 	m.tasks[t.ID] = t
-	m.active = t.ID
+	// 只在该空间没有"正在跑的任务"时才把它设为当前任务：订阅会周期性地批量建任务，
+	// 若无条件抢占 m.active，用户正在看/正在跑的任务会被后台任务顶掉。
+	becameActive := false
+	if cur, ok := m.tasks[m.active]; !ok || cur == nil || isTerminalStatus(cur.Status) || cur.Paused {
+		m.active = t.ID
+		becameActive = true
+	}
 	m.mu.Unlock()
-	m.applyTaskEgress(t.ID) // 新任务成为 active → 据其出口选择设 MITM 上游
+	if becameActive {
+		m.applyTaskEgress(t.ID) // 新任务成为 active → 据其出口选择设 MITM 上游
+	}
 	return t, nil
 }
 
-// applyTaskEgress sets the MITM upstream per a task's egress choice, resolved against the
-// global proxy: 'direct' = force direct; '' (follow) / 'proxy' = the global proxy if set.
-// Called when a task is created or activated so its target traffic routes per the choice.
-// No-op without traffic capture. The MITM has a single shared upstream, so the active
-// task's choice wins — intended for sequential task runs, not concurrent tasks on
-// different egress.
+// applyTaskEgress sets the MITM upstream per the task's immutable space.
 func (m *Manager) applyTaskEgress(id string) {
 	if m.traffic == nil {
 		return
 	}
-	target := m.GlobalProxy() // default: follow global
+	target := m.GlobalProxy()
+	spaceID := int64(1)
 	if n, err := strconv.ParseInt(id, 10, 64); err == nil {
-		if tk, _ := m.pg.GetTask(n); tk != nil && strings.TrimSpace(tk.Egress) == "direct" {
-			target = "" // this task opts out → direct
+		if task, ok := m.Task(id); ok && task.SpaceID > 0 {
+			spaceID = task.SpaceID
+		}
+		if tk, _ := m.taskDB(id).GetTask(n); tk != nil && strings.TrimSpace(tk.Egress) == "direct" {
+			target = ""
 		}
 	}
-	_ = m.traffic.SetUpstream(target)
+	scoped, err := m.traffic.ForSpace(spaceID)
+	if err != nil {
+		log.Printf("[traffic] space %d egress unavailable: %v", spaceID, err)
+		return
+	}
+	_ = scoped.SetUpstream(target)
 }
 
 // LoadExisting rebuilds in-memory task handles from the PG task registry.
 func (m *Manager) LoadExisting() []*Task {
-	pts, err := m.pg.ListTasks()
+	pts, err := m.pg.ListTasksAll()
 	if err != nil {
 		log.Printf("[manager] reload: %v", err)
 		return nil
@@ -603,7 +623,7 @@ func (m *Manager) LoadExisting() []*Task {
 		if _, ok := m.tasks[id]; ok {
 			continue
 		}
-		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+		t := taskFromPG(pt, m.pg.ForSpace(pt.SpaceID).Exploration(pt.ExplorationID), m.interceptor)
 		m.tasks[id] = t
 		loaded = append(loaded, t)
 	}
@@ -630,7 +650,7 @@ func (m *Manager) SetTaskPaused(id string, paused bool) error {
 	if err != nil {
 		return err
 	}
-	return m.pg.SetPaused(n, paused)
+	return m.taskDB(id).SetPaused(n, paused)
 }
 
 // TaskStatus returns a task's current in-memory status (empty if unknown).
@@ -656,7 +676,7 @@ func (m *Manager) StampTaskFirstRun(id string) (int64, error) {
 		timeout = t.TimeoutSeconds
 	}
 	m.mu.RUnlock()
-	dl, err := m.pg.StampFirstRun(n, timeout)
+	dl, err := m.taskDB(id).StampFirstRun(n, timeout)
 	if err != nil {
 		return 0, err
 	}
@@ -683,7 +703,7 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 	if err != nil {
 		return false, err
 	}
-	won, err = m.pg.SetTerminalStatusGuarded(n, status)
+	won, err = m.taskDB(id).SetTerminalStatusGuarded(n, status)
 	if err != nil || !won {
 		return won, err
 	}
@@ -705,7 +725,7 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 	if err != nil {
 		return err
 	}
-	if err := m.pg.SetStatus(n, status); err != nil {
+	if err := m.taskDB(id).SetStatus(n, status); err != nil {
 		return err
 	}
 	m.mu.Lock()
@@ -732,7 +752,7 @@ func (m *Manager) ReactivateTask(id string) error {
 	if err != nil {
 		return err
 	}
-	if err := m.pg.ReactivateTask(n); err != nil {
+	if err := m.taskDB(id).ReactivateTask(n); err != nil {
 		return err
 	}
 	m.mu.Lock()
@@ -753,7 +773,7 @@ func (m *Manager) UpdateTask(id, name, description, goal, egress string, timeout
 	if err != nil {
 		return err
 	}
-	if err := m.pg.UpdateTask(n, name, description, goal, egress, timeoutSeconds, llmProfileID); err != nil {
+	if err := m.taskDB(id).UpdateTask(n, name, description, goal, egress, timeoutSeconds, llmProfileID); err != nil {
 		return err
 	}
 	m.mu.Lock()
@@ -777,7 +797,7 @@ func (m *Manager) DeleteTask(id string) error {
 	if err != nil {
 		return err
 	}
-	if err := m.pg.DeleteTask(n); err != nil {
+	if err := m.taskDB(id).DeleteTask(n); err != nil {
 		return err
 	}
 	m.mu.Lock()
@@ -873,4 +893,39 @@ func (t *Task) drainDone() []int64 {
 	ids := t.doneIntents
 	t.doneIntents = nil
 	return ids
+}
+
+// taskDB resolves immutable ownership for lifecycle operations outside HTTP requests.
+func (m *Manager) taskDB(id string) *pgdb.DB {
+	if t, ok := m.Task(id); ok {
+		return m.pg.ForSpace(t.SpaceID)
+	}
+	return m.pg
+}
+
+func (m *Manager) ProxyForSpace(spaceID int64) (string, string, error) {
+	if m.traffic == nil || !m.TrafficEnabled() {
+		return "", "", nil
+	}
+	if spaceID <= 0 {
+		return "", "", fmt.Errorf("research space required")
+	}
+	return m.traffic.ProxyForSpace(spaceID)
+}
+func (m *Manager) enrichForSpace(spaceID int64) *enrich.Engine {
+	if e, ok := m.enrichSpaces.Load(spaceID); ok {
+		return e.(*enrich.Engine)
+	}
+	candidate := enrich.New(m.pg.AssetsForSpace(spaceID), func() string {
+		addr, _, err := m.ProxyForSpace(spaceID)
+		if err != nil {
+			return "http://127.0.0.1:0"
+		}
+		return addr
+	}, 2)
+	actual, loaded := m.enrichSpaces.LoadOrStore(spaceID, candidate)
+	if loaded {
+		candidate.Close()
+	}
+	return actual.(*enrich.Engine)
 }

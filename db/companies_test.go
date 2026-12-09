@@ -11,11 +11,7 @@ func cleanupCompany(d *DB, id int64) {
 }
 
 func TestCompanyUpsertAndGet(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d.Close()
+	d := openIsolatedTestDB(t)
 	cs := d.Companies()
 
 	id, created, err := cs.UpsertCompany("Test Corp", "https://example.com/logo.png")
@@ -58,11 +54,7 @@ func TestCompanyUpsertAndGet(t *testing.T) {
 }
 
 func TestCompanyScope(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d.Close()
+	d := openIsolatedTestDB(t)
 	cs := d.Companies()
 
 	id, _, err := cs.UpsertCompany("ScopeTestCorp", "")
@@ -96,11 +88,7 @@ func TestCompanyScope(t *testing.T) {
 }
 
 func TestCompanyScopeInvalid(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d.Close()
+	d := openIsolatedTestDB(t)
 	cs := d.Companies()
 
 	id, _, err := cs.UpsertCompany("InvalidScopeCorp", "")
@@ -121,11 +109,7 @@ func TestCompanyScopeInvalid(t *testing.T) {
 }
 
 func TestResolveCompany(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d.Close()
+	d := openIsolatedTestDB(t)
 	cs := d.Companies()
 
 	id, _, err := cs.UpsertCompany("ResolveCorp", "")
@@ -162,11 +146,7 @@ func TestResolveCompany(t *testing.T) {
 }
 
 func TestUpdateScope(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d.Close()
+	d := openIsolatedTestDB(t)
 	cs := d.Companies()
 
 	id, _, err := cs.UpsertCompany("UpdateScopeCorp", "")
@@ -190,11 +170,7 @@ func TestUpdateScope(t *testing.T) {
 }
 
 func TestDeleteCompany(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d.Close()
+	d := openIsolatedTestDB(t)
 	cs := d.Companies()
 
 	id, _, err := cs.UpsertCompany("DeleteMeCorp", "")
@@ -218,11 +194,7 @@ func TestDeleteCompany(t *testing.T) {
 }
 
 func TestRecomputeAttribution(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d.Close()
+	d := openIsolatedTestDB(t)
 	cs := d.Companies()
 	as := d.Assets()
 
@@ -260,11 +232,7 @@ func TestRecomputeAttribution(t *testing.T) {
 }
 
 func TestListCompanies(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d.Close()
+	d := openIsolatedTestDB(t)
 	cs := d.Companies()
 
 	id, _, err := cs.UpsertCompany("ListTestCorp", "")

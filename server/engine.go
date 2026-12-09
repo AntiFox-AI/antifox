@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"strconv"
@@ -9,10 +10,10 @@ import (
 	"sync"
 	"time"
 
-	"antifox/engine/harness"
-	"antifox/engine/llm"
 	"antifox/agent"
 	"antifox/db"
+	"antifox/engine/harness"
+	"antifox/engine/llm"
 	"antifox/intercept"
 )
 
@@ -41,9 +42,17 @@ type Engine struct {
 	mu      sync.RWMutex
 	planner *agent.Planner
 	worker  *agent.Worker
+	loops   sync.Map // taskID -> cancel loop context on deletion
 	started sync.Map // taskID -> bool, so Run is idempotent per task
 	lastAct sync.Map // taskID -> int64 unix, last planner/worker activity (heartbeat)
 	paused  sync.Map // taskID -> bool, user-paused (planner + workers idle but loops alive)
+	// idleLogged 记录"已就无可用 LLM 打过日志"的任务，避免退避循环反复刷同样的日志。
+	idleLogged sync.Map
+
+	// 空间级 worker 配额：workers 配置项语义是「每个空间最多几个并发 work」，
+	// 不是「每任务几个」。同空间多任务共享这一份配额，避免任务叠加导致并发爆炸
+	// （实测 2 个任务 × 3 = 6 个同时跑，把 LLM 配额打满）。
+	spaceSlots sync.Map // spaceID(int64) -> chan struct{}（容量=workers，惰性创建）
 
 	// per-task execution context: each planner.Plan / worker.Execute runs under it,
 	// so pausing can CANCEL an in-flight run (not just skip the next one). Recreated
@@ -351,9 +360,24 @@ func (e *Engine) snapshotFor(t *Task) (*agent.Planner, *agent.Worker) {
 	return e.snapshot()
 }
 
-// Ready reports whether an LLM provider is configured.
+// Ready reports whether the GLOBAL active LLM pair is configured.
+//
+// 注意：这**不代表某个任务能不能跑**。绑定专属 LLM 配置（tasks.llm_profile_id）的任务
+// 走 snapshotFor(t) 拿自己的 planner/worker，全局未配置时它们照样能跑。
+// 判断"这个任务有没有 LLM 可用"必须用 ReadyFor(t) —— 用 Ready() 会导致
+// 专属配置的任务明明在消耗 token，UI 上却永远显示"已创建"。
 func (e *Engine) Ready() bool {
 	p, w := e.snapshot()
+	return p != nil && w != nil
+}
+
+// ReadyFor reports whether THIS task has a usable planner/worker: its dedicated
+// pair when it pins an LLM profile, else the global one.
+func (e *Engine) ReadyFor(t *Task) bool {
+	if t == nil {
+		return e.Ready()
+	}
+	p, w := e.snapshotFor(t)
 	return p != nil && w != nil
 }
 
@@ -369,12 +393,20 @@ func (e *Engine) Mode() string {
 // but no-op until an LLM is configured (so a task created while idle picks up
 // automatically once LLM is set from the UI).
 func (e *Engine) Run(ctx context.Context, t *Task) {
+	if _, ok := e.m.Task(t.ID); !ok {
+		return
+	}
 	if _, loaded := e.started.LoadOrStore(t.ID, true); loaded {
 		t.Notify() // already running — just nudge a planning round
 		return
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	e.loops.Store(t.ID, cancel)
 	e.touch(t.ID)
 	go e.plannerLoop(ctx, t)
+	// 每个任务都起 workers 个 loop —— 这样同空间有多个任务时，谁的意图先就绪谁先跑，
+	// 不会因为"任务启动晚"就永远饿着。真正的并发上限由 spaceSlot 在执行前卡住：
+	// 同一空间同时最多 workers 个 loop 拿到槽位，其余在 acquire 处等待。
 	workers := e.m.Workers()
 	for i := 0; i < workers; i++ {
 		go e.workerLoop(ctx, t, fmt.Sprintf("work#%d", i+1))
@@ -384,6 +416,11 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 }
 
 func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
+	// 连续规划失败计数：用于失败退避。规划是事件驱动的（等 t.notify），
+	// 一旦某轮因为限流/网关错误失败，若之后没有任何事件（worker 全部 blocked，
+	// 没有回写触发 Notify），这个任务就永远不再规划——UI 上表现是"一直 running
+	// 但零活动"。所以失败后必须自己安排重试，成功一轮即清零。
+	planFails := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -401,6 +438,15 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			}
 			planner, _ := e.snapshotFor(t)
 			if planner == nil {
+				// 静默 continue 是最难排查的形态：任务看起来"已创建"、UI 毫无提示，
+				// 实际是拿不到 LLM 永远不规划。每个任务只打一次，避免退避循环刷屏。
+				if _, logged := e.idleLogged.LoadOrStore(t.ID, true); !logged {
+					why := "全局 LLM 未配置"
+					if t.LLMProfileID != nil {
+						why = fmt.Sprintf("绑定的 LLM 配置 #%d 不可用（缺 API Key 或构建失败）", *t.LLMProfileID)
+					}
+					log.Printf("[engine] task %s 无可用 LLM（%s），planner 循环空转直到配置可用", t.ID, why)
+				}
 				continue // idle until LLM configured
 			}
 			if e.IsPaused(t.ID) {
@@ -431,11 +477,20 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			doneIntents := t.drainDone()
 			e.incInflight(t.ID)
 			taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
-			met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, doneIntents, emit)
+			met, reason, err := planner.Plan(ectx, taskIDInt, e.m.pg.AssetsForSpace(t.SpaceID), t.Store, t.Goal, doneIntents, emit)
 			e.decInflight(t.ID)
 			switch {
 			case err != nil && ectx.Err() == nil:
-				log.Printf("[planner] task %s 规划出错: %v", t.ID, err)
+				planFails++
+				wait := plannerRetryBackoff(planFails)
+				log.Printf("[planner] task %s 规划出错(连续第 %d 次): %v；%s 后自动重试", t.ID, planFails, err, wait)
+				// 自己安排下一次唤醒：不依赖外部事件，否则限流后任务会静默卡死。
+				// Notify 只是投递到带缓冲的 channel（满则丢弃），这里不会阻塞。
+				time.AfterFunc(wait, func() {
+					if ctx.Err() == nil {
+						t.Notify()
+					}
+				})
 			case met:
 				log.Printf("[planner] task %s 判定目标达成: %s", t.ID, reason)
 				// 所有目标达成 → 持久化任务状态为 done（前端 DTO 会优先展示该终态）。
@@ -448,6 +503,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				e.cancelExec(t.ID)
 			default:
 				log.Printf("[planner] task %s 规划完成", t.ID)
+			}
+			if err == nil || ectx.Err() != nil {
+				planFails = 0 // 这一轮规划真的跑通了（或任务被取消），退避归零
 			}
 			e.touch(t.ID)
 		}
@@ -486,106 +544,132 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 			}
 			continue // 任务已终态(done/failed/timeout):停止领取遗留意图,别在完成后空跑 frontier
 		}
+		// 【每空间并发上限】先抢槽位再领意图。
+		// 顺序很重要：若先 claim 再等槽位，意图会被"占着不动"（owner 已写但没执行），
+		// 实测表现为意图状态长期停在 open、UI 看起来像空跑。先抢槽位保证领到就一定在跑。
+		if !e.acquireSpaceSlot(ctx, t.SpaceID) {
+			return // ctx 取消（任务停止/服务关闭）
+		}
 		intent := e.claimNext(t, name)
 		if intent == nil {
+			e.releaseSpaceSlot(t.SpaceID) // 没抢到活，立刻还槽位给同空间其他任务
 			if sleepCtx(ctx, 800*time.Millisecond) {
 				return
 			}
 			continue
 		}
 		log.Printf("[worker %s] task %s 领取意图 #%d", name, t.ID, intent.ID)
-		e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
-		e.touch(t.ID)
-		emit := func(r db.Activity) { e.emitActivity(t, r) }
-		ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
-		// per-work child context so the planner's kill_work can stop just this work.
-		workCtx, workCancel := context.WithCancel(ectx)
-		e.registerWork(intent.ID, workCancel)
-		// wrap the guard hooks so steer_work can inject a mid-run course-correction
-		// for THIS intent (drained before the worker's next tool call).
-		iid := intent.ID
-		taskEmit := func(a db.Activity) {
-			nid := iid
-			a.NodeID, a.Worker = &nid, name
-			emit(a)
-		}
-		workCtx = intercept.WithTaskContext(workCtx, t.ID, fmt.Sprintf("%s · #%d", name, iid), taskEmit)
-		hooks := steerHooks{inner: t.Guard.Hooks(), drain: func() (string, bool) { return e.drainSteer(iid) }}
-		wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
-		e.incInflight(t.ID) // 计入在跑,供收尾时序 drain 等待
-		reason, wrote, err := worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich)
-		// model_error 收场 → 额外重跑几次（退避后再试）。仅在意图仍属本 work、任务
-		// 未暂停/未终止/未取消【且未进入收尾】时重试；否则让位给对应分支处理(收尾期不
-		// 再重试,避免退避挤占其他 worker 的优雅收尾窗口)。
-		for attempt := 1; attempt <= modelErrorRetries &&
-			reason == harness.ReasonModelError &&
-			workCtx.Err() == nil && ectx.Err() == nil && !e.IsPaused(t.ID) && !e.isSettling(t.ID); attempt++ {
-			log.Printf("[worker %s] task %s 意图 #%d model_error 收场，%v 后重试 (%d/%d)",
-				name, t.ID, intent.ID, modelErrorRetryBackoff, attempt, modelErrorRetries)
-			if sleepCtx(workCtx, modelErrorRetryBackoff) {
-				break // 退避期间被取消（终止/暂停）→ 交给下方分支处理
-			}
-			reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich)
-		}
-		e.decInflight(t.ID)
-		// CAPTURE kill state BEFORE unregisterWork cancels workCtx. kill = this work's
-		// ctx was cancelled (planner kill_work) while the TASK ctx kept running; a
-		// pause cancels the task ctx (ectx) instead. Checking workCtx.Err() AFTER
-		// unregister would always be true (unregister cancels it) → every completed
-		// work would be wrongly marked stopped.
-		killed := workCtx.Err() != nil && ectx.Err() == nil
-		e.unregisterWork(intent.ID)
-		// if a pause cancelled this run mid-flight, return the intent to the frontier
-		// so it is re-claimed (and re-run from scratch) on resume — not marked done.
-		if ectx.Err() != nil && e.IsPaused(t.ID) {
-			_ = t.Store.SetIntentState(intent.ID, "open")
-			continue
-		}
-		// 任务超时收尾的硬兜底 cancel(非 pause、非 kill)取消了本 run → 归为 exhausted(已收尾),
-		// 不要误标 blocked。此时 worker 通常已在 settlement 阶段把结果写回。
-		if ectx.Err() != nil && e.isSettling(t.ID) {
-			_ = t.Store.SetIntentState(intent.ID, "exhausted")
-			log.Printf("[worker %s] task %s 意图 #%d 因任务超时收尾结束(exhausted)，写回 %s", name, t.ID, intent.ID, wrote)
-			e.touch(t.ID)
-			continue
-		}
-		// 任务已判完成(done via 常规路径)→ 上面 cancelExec 取消了本 run。意图结果已无意义,
-		// 标 stopped(不是 blocked),别污染已完成任务的意图状态。
-		if ectx.Err() != nil && isTerminalStatus(e.m.TaskStatus(t.ID)) {
-			_ = t.Store.SetIntentState(intent.ID, "stopped")
-			log.Printf("[worker %s] task %s 意图 #%d 因任务已完成而取消(stopped)", name, t.ID, intent.ID)
-			e.touch(t.ID)
-			continue
-		}
-		// killed by the planner: mark stopped (don't write back results, don't auto-reclaim).
-		if killed {
-			_ = t.Store.SetIntentState(intent.ID, "stopped")
-			log.Printf("[worker %s] task %s 意图 #%d 被终止(stopped)", name, t.ID, intent.ID)
-			e.touch(t.ID)
-			t.Notify()
-			continue
-		}
-		if err != nil {
-			log.Printf("[worker %s] intent %d: %v", name, intent.ID, err)
-		}
-		// terminal分流：撞步数上限 ≠ 完成。max_turns→exhausted（规划者据此知道这个方向
-		// 试过但没真正做完、需换角度，而非当成已覆盖永久跳过）；出错→blocked；正常→done。
-		state := "done"
-		switch {
-		case err != nil:
-			state = "blocked"
-		case reason == harness.ReasonMaxTurns:
-			state = "exhausted"
-			log.Printf("[worker %s] intent %d 撞步数上限(exhausted)，本次写回 %s", name, intent.ID, wrote)
-		case reason == harness.ReasonTimeout:
-			state = "exhausted"
-			log.Printf("[worker %s] intent %d 运行超时(exhausted)，收尾后写回 %s", name, intent.ID, wrote)
-		}
-		_ = t.Store.SetIntentState(intent.ID, state)
-		log.Printf("[worker %s] task %s 意图 #%d 结束: %s (写回 %s)", name, t.ID, intent.ID, state, wrote)
-		e.touch(t.ID)
-		t.NotifyDone(intent.ID) // results changed the graph -> wake the planner (with the just-finished intent id)
+		// 执行体抽出成独立方法：它有 5 处提前退出（暂停/收尾/任务完成/被kill），
+		// 槽位必须每条路径都归还——方法内用 defer 统一兜住，避免漏放导致并发永久泄漏。
+		e.runOneIntent(ctx, t, name, intent, e.workerFor(t))
 	}
+}
+
+// runOneIntent 执行一条已领取的意图，返回后必定归还空间槽位。
+//
+// 抽成独立方法而不是内联在 workerLoop 里，是因为执行体有 5 处提前退出
+// （暂停/收尾/任务完成/被 kill/空闲），槽位必须每条路径都归还——
+// 内联时只能在每个 continue 前手动 release，漏一处就等于永久漏一个并发额度，
+// 同空间其他任务会逐渐饿死。用 defer 一次性兜住，彻底消除这个隐患。
+func (e *Engine) runOneIntent(ctx context.Context, t *Task, name string, intent *db.Node, worker *agent.Worker) {
+	defer e.releaseSpaceSlot(t.SpaceID)
+	if worker == nil {
+		return
+	}
+	e.touch(t.ID)
+	emit := func(r db.Activity) { e.emitActivity(t, r) }
+	ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
+	// per-work child context so the planner's kill_work can stop just this work.
+	workCtx, workCancel := context.WithCancel(ectx)
+	e.registerWork(intent.ID, workCancel)
+	// wrap the guard hooks so steer_work can inject a mid-run course-correction
+	// for THIS intent (drained before the worker's next tool call).
+	iid := intent.ID
+	taskEmit := func(a db.Activity) {
+		nid := iid
+		a.NodeID, a.Worker = &nid, name
+		emit(a)
+	}
+	workCtx = intercept.WithTaskContext(workCtx, t.ID, fmt.Sprintf("%s · #%d", name, iid), taskEmit)
+	hooks := steerHooks{inner: t.Guard.Hooks(), drain: func() (string, bool) { return e.drainSteer(iid) }}
+	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	e.incInflight(t.ID) // 计入在跑,供收尾时序 drain 等待
+	reason, wrote, err := worker.Execute(workCtx, name, wTaskID, e.m.pg.AssetsForSpace(t.SpaceID), t.Store, intent, hooks, emit, e.m.enrichForSpace(t.SpaceID))
+	// model_error 收场 → 额外重跑几次（退避后再试）。仅在意图仍属本 work、任务
+	// 未暂停/未终止/未取消【且未进入收尾】时重试；否则让位给对应分支处理(收尾期不
+	// 再重试,避免退避挤占其他 worker 的优雅收尾窗口)。
+	for attempt := 1; attempt <= modelErrorRetries &&
+		reason == harness.ReasonModelError &&
+		workCtx.Err() == nil && ectx.Err() == nil && !e.IsPaused(t.ID) && !e.isSettling(t.ID); attempt++ {
+		log.Printf("[worker %s] task %s 意图 #%d model_error 收场，%v 后重试 (%d/%d)",
+			name, t.ID, intent.ID, modelErrorRetryBackoff, attempt, modelErrorRetries)
+		if sleepCtx(workCtx, modelErrorRetryBackoff) {
+			break // 退避期间被取消（终止/暂停）→ 交给下方分支处理
+		}
+		reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.pg.AssetsForSpace(t.SpaceID), t.Store, intent, hooks, emit, e.m.enrichForSpace(t.SpaceID))
+	}
+	e.decInflight(t.ID)
+	// CAPTURE kill state BEFORE unregisterWork cancels workCtx. kill = this work's
+	// ctx was cancelled (planner kill_work) while the TASK ctx kept running; a
+	// pause cancels the task ctx (ectx) instead. Checking workCtx.Err() AFTER
+	// unregister would always be true (unregister cancels it) → every completed
+	// work would be wrongly marked stopped.
+	killed := workCtx.Err() != nil && ectx.Err() == nil
+	e.unregisterWork(intent.ID)
+	// if a pause cancelled this run mid-flight, return the intent to the frontier
+	// so it is re-claimed (and re-run from scratch) on resume — not marked done.
+	if ectx.Err() != nil && e.IsPaused(t.ID) {
+		_ = t.Store.SetIntentState(intent.ID, "open")
+		return
+	}
+	// 任务超时收尾的硬兜底 cancel(非 pause、非 kill)取消了本 run → 归为 exhausted(已收尾),
+	// 不要误标 blocked。此时 worker 通常已在 settlement 阶段把结果写回。
+	if ectx.Err() != nil && e.isSettling(t.ID) {
+		_ = t.Store.SetIntentState(intent.ID, "exhausted")
+		log.Printf("[worker %s] task %s 意图 #%d 因任务超时收尾结束(exhausted)，写回 %s", name, t.ID, intent.ID, wrote)
+		e.touch(t.ID)
+		return
+	}
+	// 任务已判完成(done via 常规路径)→ 上面 cancelExec 取消了本 run。意图结果已无意义,
+	// 标 stopped(不是 blocked),别污染已完成任务的意图状态。
+	if ectx.Err() != nil && isTerminalStatus(e.m.TaskStatus(t.ID)) {
+		_ = t.Store.SetIntentState(intent.ID, "stopped")
+		log.Printf("[worker %s] task %s 意图 #%d 因任务已完成而取消(stopped)", name, t.ID, intent.ID)
+		e.touch(t.ID)
+		return
+	}
+	// killed by the planner: mark stopped (don't write back results, don't auto-reclaim).
+	if killed {
+		_ = t.Store.SetIntentState(intent.ID, "stopped")
+		log.Printf("[worker %s] task %s 意图 #%d 被终止(stopped)", name, t.ID, intent.ID)
+		e.touch(t.ID)
+		t.Notify()
+		return
+	}
+	if err != nil {
+		log.Printf("[worker %s] intent %d: %v", name, intent.ID, err)
+	}
+	// terminal分流：撞步数上限 ≠ 完成。max_turns→exhausted（规划者据此知道这个方向
+	// 试过但没真正做完、需换角度，而非当成已覆盖永久跳过）；出错→blocked；正常→done。
+	state := "done"
+	switch {
+	case err != nil:
+		state = "blocked"
+	case reason == harness.ReasonMaxTurns:
+		state = "exhausted"
+		log.Printf("[worker %s] intent %d 撞步数上限(exhausted)，本次写回 %s", name, intent.ID, wrote)
+	case reason == harness.ReasonTimeout:
+		state = "exhausted"
+		log.Printf("[worker %s] intent %d 运行超时(exhausted)，收尾后写回 %s", name, intent.ID, wrote)
+	}
+	_ = t.Store.SetIntentState(intent.ID, state)
+	log.Printf("[worker %s] task %s 意图 #%d 结束: %s (写回 %s)", name, t.ID, intent.ID, state, wrote)
+	// 自动回写资产覆盖：意图跑完 = 它锚定的那些资产"测过了"，否则 reviewed_at 永远为空，
+	// 规划器就无法判断"未测 P0 清零了没"。结果口径（宽松 + 标注）：
+	//   写回漏洞 > 不可达(超时/撞上限) > 无洞(clean)
+	e.markIntentsAssets(t, intent.ID, state, wrote)
+	e.touch(t.ID)
+	t.NotifyDone(intent.ID) // results changed the graph -> wake the planner (with the just-finished intent id)
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) (done bool) {
@@ -605,4 +689,135 @@ func (e *Engine) claimNext(t *Task, name string) *db.Node {
 		}
 	}
 	return nil
+}
+
+func (e *Engine) removeTask(id string) {
+	e.Pause(id)
+	if c, ok := e.loops.LoadAndDelete(id); ok {
+		c.(context.CancelFunc)()
+	}
+	e.started.Delete(id)
+}
+
+// plannerRetryBackoff returns how long to wait before retrying a failed planning
+// round. 2s → 4s → 8s … 封顶 2 分钟：限流（429 routing_cooldown）通常按分钟级恢复，
+// 太短会持续打爆网关，太长则任务看起来又像卡死。
+func plannerRetryBackoff(fails int) time.Duration {
+	if fails <= 0 {
+		return 2 * time.Second
+	}
+	d := time.Duration(1<<uint(minInt(fails, 7))) * time.Second // 2s,4s,…,128s
+	if d > 2*time.Minute {
+		d = 2 * time.Minute
+	}
+	return d
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// markIntentsAssets 只处理明确标记 intent_type=test 的意图；信息收集/资产发现、
+// 旧意图（无类型）和失败意图都不写 reviewed_at。资产入库、HTTP 可访问性探测、
+// 标题/指纹收集不等于漏洞测试。
+func (e *Engine) markIntentsAssets(t *Task, intentID int64, state string, wrote agent.WriteCounts) {
+	if t == nil || t.Store == nil {
+		return
+	}
+	intent, err := t.Store.GetNode(intentID)
+	if err != nil || intent == nil || intent.Kind != db.KindIntent {
+		return
+	}
+	var payload struct {
+		IntentType string `json:"intent_type"`
+	}
+	if json.Unmarshal(intent.Payload, &payload) != nil || payload.IntentType != "test" {
+		// Fail closed：collection、legacy、不合法类型都不能把资产标为"clean/已测"。
+		return
+	}
+	ids, err := t.Store.AnchoredAssets(intentID)
+	if err != nil || len(ids) == 0 {
+		return
+	}
+	as := e.m.pg.AssetsForSpace(t.SpaceID)
+	if as == nil {
+		return
+	}
+	// ⚠️ state=blocked 绝大多数是**基础设施故障**（429 限流/网关超时/模型错误），
+	// 资产压根没被碰过。此时若标记 reviewed，会造成"假清零"：P0 显示已测完，
+	// 实际一条都没打，覆盖度彻底失真、且这些资产再也不会被派意图。
+	// 实测事故：LLM 路由冷却期间，意图 #705/#716/#719 全部因 429 失败，
+	// 却把 10 个资产标成 unreachable。所以 blocked 一律不标记，保持未测等重试。
+	//
+	// exhausted（撞步数上限/运行超时）才是"真的测了但没测透"→ unreachable，值得重测。
+	if wrote.Findings > 0 {
+		// 有产出就该记：即使最终 state 是 blocked，漏洞是真的
+		if n, err := as.MarkAssetReviewed(ids, "", "", "vuln"); err == nil && n > 0 {
+			log.Printf("[coverage] task %s 意图 #%d 标记 %d 个资产已测(vuln)", t.ID, intentID, n)
+		}
+		return
+	}
+	switch state {
+	case "blocked":
+		// 未真正执行完 → 不标记，让资产保持未测状态，等下一轮重试
+		return
+	case "exhausted":
+		if n, err := as.MarkAssetReviewed(ids, "", "", "unreachable"); err == nil && n > 0 {
+			log.Printf("[coverage] task %s 意图 #%d 标记 %d 个资产已测(unreachable)", t.ID, intentID, n)
+		}
+	default: // done
+		if n, err := as.MarkAssetReviewed(ids, "", "", "clean"); err == nil && n > 0 {
+			log.Printf("[coverage] task %s 意图 #%d 标记 %d 个资产已测(clean)", t.ID, intentID, n)
+		}
+	}
+}
+
+// spaceSlot 返回某空间的 worker 槽位通道（容量 = 配置的 workers）。
+// 惰性创建：第一次访问该空间时按当前 workers 配置建通道。
+// 注意容量在建通道时固定——运行时改 workers 只对之后新建的空间生效，
+// 与 UI 文案"修改后对之后启动的任务生效"一致。
+func (e *Engine) spaceSlot(spaceID int64) chan struct{} {
+	if v, ok := e.spaceSlots.Load(spaceID); ok {
+		return v.(chan struct{})
+	}
+	n := e.m.Workers()
+	if n <= 0 {
+		n = defaultWorkers
+	}
+	ch := make(chan struct{}, n)
+	actual, _ := e.spaceSlots.LoadOrStore(spaceID, ch)
+	return actual.(chan struct{})
+}
+
+// acquireSpaceSlot 抢本空间的一个 worker 槽位。抢不到就阻塞等待，
+// 或在 ctx 取消（任务停止/服务关闭）时返回 false。
+//
+// 这是"每空间最多 N 个并发 work"的落点：同空间的多个任务共享同一组槽位，
+// 谁抢到谁跑，总量严格不超过 N。任务之间不抢占（每个任务仍有自己的 loop），
+// 所以不会出现"某任务永远排队"的饿死——只要它有待跑意图，迟早会抢到空闲槽位。
+func (e *Engine) acquireSpaceSlot(ctx context.Context, spaceID int64) bool {
+	select {
+	case e.spaceSlot(spaceID) <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// releaseSpaceSlot 归还槽位。
+func (e *Engine) releaseSpaceSlot(spaceID int64) {
+	ch := e.spaceSlot(spaceID)
+	select {
+	case <-ch:
+	default: // 没占着（异常路径）—— 不阻塞、不 panic
+	}
+}
+
+// workerFor 取本任务当前可用的 worker 实例（LLM 未就绪时返回 nil）。
+func (e *Engine) workerFor(t *Task) *agent.Worker {
+	_, w := e.snapshotFor(t)
+	return w
 }

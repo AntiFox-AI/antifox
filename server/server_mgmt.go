@@ -19,9 +19,10 @@ import (
 	"text/template/parse"
 	"time"
 
-	"antifox/engine/skill"
 	"antifox/agent"
 	"antifox/db"
+	"antifox/engine/llm"
+	"antifox/engine/skill"
 )
 
 // reSkillName is the base character-set pattern; validSkillName enforces
@@ -48,12 +49,16 @@ func validSkillName(name string) bool {
 var reAgentKey = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 
 // pgReady returns the PG handle, or writes 503 and returns nil if unavailable.
-func (s *Server) pg(w http.ResponseWriter) *db.DB {
-	if s.m.pg == nil {
+func (s *Server) pg(w http.ResponseWriter, r ...*http.Request) *db.DB {
+	pg := s.m.pg
+	if len(r) > 0 && r[0] != nil {
+		pg = s.spaceDB(r[0])
+	}
+	if pg == nil {
 		writeErr(w, 503, "管理后台数据源(PostgreSQL)未连接")
 		return nil
 	}
-	return s.m.pg
+	return pg
 }
 
 func pathInt(r *http.Request, name string) (int64, bool) {
@@ -67,6 +72,10 @@ func decode(r *http.Request, v any) error { return json.NewDecoder(r.Body).Decod
 
 func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if _, ok := s.taskInSpace(r, id); !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
 	s.engine.Pause(id) // cancel running loops before removing
 	if err := s.m.DeleteTask(id); err != nil {
 		writeErr(w, 500, err.Error())
@@ -78,7 +87,7 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 // ---------- agents ----------
 
 func (s *Server) pgListAgents(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -102,7 +111,7 @@ func (s *Server) pgListAgents(w http.ResponseWriter, r *http.Request) {
 // pgCreateAgent creates a CUSTOM conversational agent (builtin=false, role
 // 'assistant') and seeds it a starter prompt so its editor isn't blank.
 func (s *Server) pgCreateAgent(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -188,7 +197,7 @@ func (s *Server) pgDeleteAgent(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) agentByKey(w http.ResponseWriter, r *http.Request) (*db.DB, *db.Agent, bool) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return nil, nil, false
 	}
@@ -476,6 +485,10 @@ func (s *Server) pgPromptVars(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"variables": vars})
 }
 
+// pgPreviewPrompt 渲染提示词。两种模式：
+//   - 只渲染正文（template 传入或取当前版本）→ rendered；
+//   - 生效预览（full=true）→ 返回"正文 + 代码固定段 + 可见技能清单"，
+//     与运行期 promptParts 完全一致，用来回答"我改了到底长什么样"。
 func (s *Server) pgPreviewPrompt(w http.ResponseWriter, r *http.Request) {
 	pg, a, ok := s.agentByKey(w, r)
 	if !ok {
@@ -484,6 +497,7 @@ func (s *Server) pgPreviewPrompt(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Template string            `json:"template"`
 		Sample   map[string]string `json:"sample"`
+		Full     bool              `json:"full"`
 	}
 	_ = decode(r, &body)
 	vars, _ := pg.PromptVars(a.ID)
@@ -495,7 +509,45 @@ func (s *Server) pgPreviewPrompt(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"rendered": "", "error": err.Error()})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"rendered": rendered})
+	out := map[string]any{"rendered": rendered}
+	if body.Full {
+		// 固定段用当前模板渲染不到的运行期变量占位；工作目录取该 agent 的真实工作目录，
+		// 让预览里的路径与线上一致。
+		workDir := agent.ResearchDir(s.dataDir, requestSpaceID(r))
+		bodyText, tail := agent.PreviewSystemPrompt(a.Key, workDir, s.previewProxyAddr(), "")
+		out["body"] = bodyText
+		out["tail"] = tail
+		out["skills"] = subscriptionSkillListing(s.skillDir, pg, a.ID)
+		out["full"] = bodyText + tail
+	}
+	writeJSON(w, 200, out)
+}
+
+// previewProxyAddr 只用于预览文案：真实代理地址在运行期按空间解析，这里给占位。
+func (s *Server) previewProxyAddr() string {
+	if s.m == nil || s.m.traffic == nil {
+		return "127.0.0.1:8788"
+	}
+	return s.m.traffic.ProxyAddr()
+}
+
+// pgRestorePromptVersion 回滚：把当前版本指回历史版本（不删除任何版本，可再滚回来）。
+func (s *Server) pgRestorePromptVersion(w http.ResponseWriter, r *http.Request) {
+	pg, a, ok := s.agentByKey(w, r)
+	if !ok {
+		return
+	}
+	ver, err := strconv.Atoi(r.PathValue("version"))
+	if err != nil || ver <= 0 {
+		writeErr(w, 400, "版本号无效")
+		return
+	}
+	if err := pg.RestorePromptVersion(a.ID, ver); err != nil {
+		writeErr(w, 404, err.Error())
+		return
+	}
+	cur, _ := pg.CurrentPrompt(a.ID)
+	writeJSON(w, 200, map[string]any{"ok": true, "version": ver, "prompt": cur})
 }
 
 func (s *Server) pgGetAgentVisibility(w http.ResponseWriter, r *http.Request) {
@@ -538,7 +590,7 @@ func (s *Server) pgSetAgentVisibility(w http.ResponseWriter, r *http.Request) {
 // ---------- tools (内置工具目录) ----------
 
 func (s *Server) pgListTools(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -558,7 +610,7 @@ func (s *Server) pgListTools(w http.ResponseWriter, r *http.Request) {
 // default move), agent binding, and enabled. key is taken from the path and never
 // changes (it is welded to the Go handler).
 func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -594,7 +646,7 @@ func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
 // schema, agent binding) and re-enables it — the explicit "恢复默认" action, since
 // startup seeding is first-insert-only and never overwrites edits.
 func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -632,7 +684,7 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 // ---------- mcp ----------
 
 func (s *Server) pgListMCP(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -654,7 +706,7 @@ func (s *Server) pgListMCP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -696,7 +748,7 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pgDeleteMCP(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -711,7 +763,7 @@ func (s *Server) pgDeleteMCP(w http.ResponseWriter, r *http.Request) {
 // pgRefreshMCP re-discovers one MCP's tools on demand and re-caches them, so a
 // config change or an earlier discovery failure can be fixed without a restart.
 func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -744,7 +796,7 @@ func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
 
 // pgMCPTools returns one MCP's cached tools (name + description) for the detail UI.
 func (s *Server) pgMCPTools(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -811,7 +863,7 @@ func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/skills/stats — per-skill invocation stats (reuse observability).
 func (s *Server) fsSkillStats(w http.ResponseWriter, r *http.Request) {
-	stats, err := s.m.pg.SkillStats()
+	stats, err := s.spaceDB(r).SkillStats()
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -910,7 +962,7 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	s.m.pg.RecordAudit(auditActor(r), "skill", "create_skill", "success", clientIP(r), "创建 skill "+body.Name, nil)
+	s.spaceDB(r).RecordAudit(auditActor(r), "skill", "create_skill", "success", clientIP(r), "创建 skill "+body.Name, nil)
 	writeJSON(w, 201, map[string]any{"name": body.Name})
 }
 
@@ -950,7 +1002,7 @@ func (s *Server) fsUpdateSkillMeta(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	s.m.pg.RecordAudit(auditActor(r), "skill", "update_skill_meta", "success", clientIP(r), "修改 skill 元信息 "+name, nil)
+	s.spaceDB(r).RecordAudit(auditActor(r), "skill", "update_skill_meta", "success", clientIP(r), "修改 skill 元信息 "+name, nil)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -1208,7 +1260,7 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "安装失败："+err.Error())
 		return
 	}
-	s.m.pg.RecordAudit(auditActor(r), "skill", "upload_skill", "success", clientIP(r), "上传安装 skill "+name, nil)
+	s.spaceDB(r).RecordAudit(auditActor(r), "skill", "upload_skill", "success", clientIP(r), "上传安装 skill "+name, nil)
 	writeJSON(w, 201, map[string]any{"name": name, "files": entries})
 }
 
@@ -1223,7 +1275,7 @@ func readZipEntry(zr *zip.Reader, name string) ([]byte, error) {
 }
 
 func (s *Server) fsDeleteSkill(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -1384,7 +1436,7 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	s.m.pg.RecordAudit(auditActor(r), "skill", "edit_skill_file", "success", clientIP(r), "编辑 skill 文件 "+name+"/"+file, nil)
+	s.spaceDB(r).RecordAudit(auditActor(r), "skill", "edit_skill_file", "success", clientIP(r), "编辑 skill 文件 "+name+"/"+file, nil)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -1444,7 +1496,7 @@ func (s *Server) fsDeletePath(w http.ResponseWriter, r *http.Request) {
 // ---------- skill visibility ----------
 
 func (s *Server) pgSkillVisibility(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -1457,7 +1509,7 @@ func (s *Server) pgSkillVisibility(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pgToggleSkillVisibility(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -1480,7 +1532,7 @@ func (s *Server) pgToggleSkillVisibility(w http.ResponseWriter, r *http.Request)
 // ---------- visibility (MCP resource side + toggle) ----------
 
 func (s *Server) pgResourceVisibility(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -1494,7 +1546,7 @@ func (s *Server) pgResourceVisibility(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pgToggleVisibility(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -1518,7 +1570,7 @@ func (s *Server) pgToggleVisibility(w http.ResponseWriter, r *http.Request) {
 // ---------- llm profiles ----------
 
 func (s *Server) pgListProfiles(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -1531,22 +1583,50 @@ func (s *Server) pgListProfiles(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
 	// APIKey has json:"-" on db.LLMProfile so it is never leaked to the UI on
 	// read; accept it here via a sibling field for create/update.
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	var body struct {
 		db.LLMProfile
 		APIKey string `json:"api_key"`
 	}
-	if err := decode(r, &body); err != nil {
+	if err := json.Unmarshal(raw, &body); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
 	p := body.LLMProfile
 	p.APIKey = body.APIKey
+	// 自定义请求头在入库前校验：非法头名会被 net/http 静默丢弃，用户以为配了却没生效，
+	// 所以宁可在保存时就 400 报错。nil 保持 nil（=不改已存值），空 map = 显式清空。
+	if p.CustomHeaders != nil {
+		norm, herr := llm.NormalizeCustomHeaders(p.CustomHeaders)
+		if herr != nil {
+			writeErr(w, 400, herr.Error())
+			return
+		}
+		p.CustomHeaders = norm
+	}
+	// streaming 的零值是 false（非流式），而它默认应为 true。旧客户端/脚本 PUT 时不带
+	// 这个键，不能因此把配置静默改成非流式：缺省时沿用已存值（新建则取 true）。
+	var keys map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &keys)
+	if _, ok := keys["streaming"]; !ok {
+		if p.ID > 0 {
+			if cur, err := pg.ProfileByID(p.ID); err == nil && cur != nil {
+				p.Streaming = cur.Streaming
+			}
+		} else {
+			p.Streaming = true
+		}
+	}
 	id, err := pg.SaveProfile(&p)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -1562,7 +1642,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pgDeleteProfile(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -1576,7 +1656,7 @@ func (s *Server) pgDeleteProfile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pgActivateProfile(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -1604,7 +1684,7 @@ var llmRoleKeys = []string{"planner", "worker", "mainagent"}
 // pgLLMRoles returns each role's bound LLM profile id (0 = follow global active) — the
 // 角色分工 matrix. Lets the user route e.g. worker→cheap, 报告富化→strong (Claude).
 func (s *Server) pgLLMRoles(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -1631,7 +1711,7 @@ func (s *Server) pgLLMRoles(w http.ResponseWriter, r *http.Request) {
 // pgSetLLMRole sets one role's LLM profile (profile_id 0 = follow global active), then
 // rebuilds the live agents so it takes effect immediately.
 func (s *Server) pgSetLLMRole(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}
@@ -1665,7 +1745,7 @@ func (s *Server) pgSetLLMRole(w http.ResponseWriter, r *http.Request) {
 
 // pgLLMPoolStatus reports failover on/off + each profile's chain position + breaker state.
 func (s *Server) pgLLMPoolStatus(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if s.pg(w, r) == nil {
 		return
 	}
 	writeJSON(w, 200, s.llmPoolStatus())
@@ -1674,7 +1754,7 @@ func (s *Server) pgLLMPoolStatus(w http.ResponseWriter, r *http.Request) {
 // pgSetLLMPool toggles the failover master switch, then rebuilds the running engine so
 // the active provider is (un)wrapped with the pool immediately.
 func (s *Server) pgSetLLMPool(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if s.pg(w, r) == nil {
 		return
 	}
 	var body struct {
@@ -1695,7 +1775,7 @@ func (s *Server) pgSetLLMPool(w http.ResponseWriter, r *http.Request) {
 // pgResetLLMPool clears a tripped profile's breaker (profile_id=0 → clear all) — the
 // UI's "立即恢复" action.
 func (s *Server) pgResetLLMPool(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
+	if s.pg(w, r) == nil {
 		return
 	}
 	var body struct {
@@ -1715,7 +1795,7 @@ func (s *Server) pgResetLLMPool(w http.ResponseWriter, r *http.Request) {
 // pgSetProfilePool sets one profile's failover chain settings (priority + exclude),
 // then rebuilds so the new chain order/membership takes effect.
 func (s *Server) pgSetProfilePool(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
+	pg := s.pg(w, r)
 	if pg == nil {
 		return
 	}

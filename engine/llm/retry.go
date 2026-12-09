@@ -29,6 +29,18 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 		return nil, err
 	}
 	retries := cfg.retries()
+	// 本次逻辑请求的整体上限：连重试一起算，避免"每次请求都卡死、重试又各自卡死"叠加成永久阻塞。
+	// 注意取消时机：成功返回时不能立刻 cancel（调用方才开始读流），必须把 cancel 绑到
+	// body 的 Close 上；失败路径则直接 cancel 释放计时器。
+	var timeoutCancel context.CancelFunc
+	if d := cfg.requestTimeout(); d > 0 {
+		ctx, timeoutCancel = context.WithTimeout(ctx, d)
+	}
+	abort := func() {
+		if timeoutCancel != nil {
+			timeoutCancel()
+		}
+	}
 	for attempt := 0; ; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 		if err != nil {
@@ -38,6 +50,9 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 
 		resp, err := cfg.HTTPClient.Do(req)
 		if err == nil && resp.StatusCode == http.StatusOK {
+			if timeoutCancel != nil {
+				resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: timeoutCancel}
+			}
 			return resp, nil
 		}
 
@@ -50,10 +65,12 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 		}
 		if attempt >= retries || !retryable {
 			if err != nil {
+				abort()
 				return nil, err
 			}
 			data, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
+			abort()
 			return nil, fmt.Errorf("%s: status %d: %s", errPrefix, resp.StatusCode, strings.TrimSpace(string(data)))
 		}
 		// A server-supplied Retry-After wins over our own backoff (capacity-aware
@@ -66,6 +83,7 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 			resp.Body.Close()
 		}
 		if !sleepCtx(ctx, delay) {
+			abort()
 			return nil, ctx.Err() // context cancelled during backoff
 		}
 	}
@@ -157,4 +175,19 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	case <-t.C:
 		return true
 	}
+}
+
+// cancelOnCloseBody ties the per-request timeout to the stream's lifetime: the
+// context stays alive while the caller reads, and is released on Close. Doing it
+// here (instead of deferring cancel in doStream) is what keeps the timeout from
+// killing every successful streaming response the moment doStream returns.
+type cancelOnCloseBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnCloseBody) Close() error {
+	err := c.ReadCloser.Close()
+	c.cancel()
+	return err
 }

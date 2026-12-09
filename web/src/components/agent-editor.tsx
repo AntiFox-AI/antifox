@@ -3,7 +3,7 @@
 import * as React from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { EyeIcon, GitCompareIcon, InfoIcon, RotateCcwIcon, SaveIcon, Trash2Icon } from "lucide-react";
+import { EyeIcon, GitCompareIcon, HistoryIcon, InfoIcon, RotateCcwIcon, SaveIcon, Trash2Icon } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -51,6 +51,8 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   const [mcpVisible, setMcpVisible] = React.useState<number[]>([]);
   const [skillVisible, setSkillVisible] = React.useState<string[]>([]);
   const [preview, setPreview] = React.useState("");
+  // 生效预览：正文 + 代码固定段 + 技能清单（与运行期完全一致）。
+  const [previewFull, setPreviewFull] = React.useState<{ body: string; tail: string; skills: string; full: string } | null>(null);
   const [maxTurns, setMaxTurns] = React.useState("0");
   const [runSecs, setRunSecs] = React.useState("600");
   const [webSearch, setWebSearch] = React.useState(false);
@@ -113,11 +115,31 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   }, [reload]);
 
   async function doPreview() {
+    setPreviewFull(null);
     try {
       const r = await api.previewAgentPrompt(agentKey, prompt);
       setPreview(r.error ? tr("agentEditor.preview.renderError", { error: r.error }) : r.rendered);
     } catch (e) {
       setPreview(tr("agentEditor.preview.previewFailed", { msg: (e as Error).message }));
+    }
+    try {
+      const f = await api.previewAgentPrompt(agentKey, undefined, undefined, true);
+      if (f.body) setPreviewFull({ body: f.body, tail: f.tail ?? "", skills: f.skills ?? "", full: f.full ?? "" });
+    } catch {
+      // 全量预览失败不影响正文预览
+    }
+  }
+
+  // 回滚到历史版本：current 指回该版本（不删除任何版本，可再滚回来）。
+  async function restoreVersion(version: number) {
+    try {
+      await api.restoreAgentPromptVersion(agentKey, version);
+      toast.success(tr("agentEditor.versions.restored", { version }));
+      setViewVer(null);
+      reload();
+      onSaved?.();
+    } catch (e) {
+      toast.error(tr("agentEditor.versions.restoreFailed", { msg: (e as Error).message }));
     }
   }
   async function savePrompt() {
@@ -379,9 +401,32 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                   <DialogTitle>{tr("agentEditor.prompt.previewTitle")}</DialogTitle>
                   <DialogDescription>{tr("agentEditor.prompt.previewDesc", { placeholder: "{{.Var}}" })}</DialogDescription>
                 </DialogHeader>
-                <pre className="bg-muted max-h-[60vh] overflow-auto whitespace-pre-wrap rounded-md p-3 font-mono text-xs">
+                <pre className="bg-muted max-h-[45vh] overflow-auto whitespace-pre-wrap rounded-md p-3 font-mono text-xs">
                   {preview}
                 </pre>
+                {previewFull && (
+                  <div className="space-y-2">
+                    <p className="text-muted-foreground text-xs">
+                      {tr("agentEditor.preview.fullHint", {
+                        body: previewFull.body.length,
+                        tail: previewFull.tail.length,
+                        total: previewFull.full.length,
+                      })}
+                    </p>
+                    <details className="rounded-md border p-2">
+                      <summary className="cursor-pointer text-xs font-medium">
+                        {tr("agentEditor.preview.fixedTail", { n: previewFull.tail.length })}
+                      </summary>
+                      <pre className="mt-2 max-h-[30vh] overflow-auto whitespace-pre-wrap font-mono text-[11px]">{previewFull.tail}</pre>
+                    </details>
+                    <details className="rounded-md border p-2">
+                      <summary className="cursor-pointer text-xs font-medium">
+                        {tr("agentEditor.preview.skills", { n: previewFull.skills.length })}
+                      </summary>
+                      <pre className="mt-2 max-h-[30vh] overflow-auto whitespace-pre-wrap font-mono text-[11px]">{previewFull.skills}</pre>
+                    </details>
+                  </div>
+                )}
               </DialogContent>
             </Dialog>
             <Button size="sm" onClick={savePrompt}>
@@ -453,7 +498,12 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                     <GitCompareIcon className="mr-1 size-3.5" /> {tr("agentEditor.versions.diffWithCurrent")}
                   </Button>
                 )}
-                <Button size="sm" onClick={() => {
+                {viewVer && viewVer.version !== versions[0]?.version && (
+                  <Button size="sm" variant="secondary" onClick={() => viewVer && void restoreVersion(viewVer.version)}>
+                    <HistoryIcon className="mr-1 size-3.5" /> {tr("agentEditor.versions.restore")}
+                  </Button>
+                )}
+                <Button variant="outline" size="sm" onClick={() => {
                   if (viewVer) { setPrompt(viewVer.template_text); setViewVer(null); toast.success(tr("agentEditor.toast.loadedToEditor", { version: viewVer.version })); }
                 }}>
                   {tr("agentEditor.versions.loadToEditor")}

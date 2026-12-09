@@ -81,15 +81,15 @@ func (d *DB) TokenDailyAll(days int) ([]DailyTokenBucket, error) {
 		days = 30
 	}
 	rows, err := d.Query(`
-		SELECT TO_CHAR(DATE_TRUNC('day', created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day,
+		SELECT TO_CHAR(DATE_TRUNC('day', a.created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day,
 		       COALESCE(SUM(input_tokens), 0),
 		       COALESCE(SUM(output_tokens), 0),
 		       COALESCE(SUM(cache_read_tokens), 0)
-		FROM activity
-		WHERE kind = 'result'
-		  AND created_at >= NOW() - ($1 * INTERVAL '1 day')
+		FROM activity a JOIN explorations e ON e.id=a.exploration_id
+		WHERE a.kind = 'result' AND e.space_id=$2
+		  AND a.created_at >= NOW() - ($1 * INTERVAL '1 day')
 		GROUP BY day
-		ORDER BY day`, days)
+		ORDER BY day`, days, d.SpaceID())
 	if err != nil {
 		return nil, err
 	}
@@ -114,7 +114,7 @@ type ExplorationStore struct {
 // CreateExploration creates a new exploration root and returns its id.
 func (d *DB) CreateExploration(description, goal string) (int64, error) {
 	var id int64
-	err := d.QueryRow(`INSERT INTO explorations(description, goal) VALUES ($1, $2) RETURNING id`, description, goal).Scan(&id)
+	err := d.QueryRow(`INSERT INTO explorations(description, goal, space_id) VALUES ($1, $2, $3) RETURNING id`, description, goal, d.SpaceID()).Scan(&id)
 	return id, err
 }
 
@@ -127,10 +127,13 @@ func (s *ExplorationStore) DB() *DB { return s.db }
 
 func (s *ExplorationStore) ID() int64 { return s.expID }
 
+// SpaceID returns the space this handle is scoped to.
+func (s *ExplorationStore) SpaceID() int64 { return s.db.SpaceID() }
+
 // Root returns the exploration's description and goal.
 func (s *ExplorationStore) Root() (description, goal string, err error) {
 	var d sql.NullString
-	err = s.db.QueryRow(`SELECT description, goal FROM explorations WHERE id=$1`, s.expID).Scan(&d, &goal)
+	err = s.db.QueryRow(`SELECT description, goal FROM explorations WHERE id=$1 AND space_id=$2`, s.expID, s.SpaceID()).Scan(&d, &goal)
 	return d.String, goal, err
 }
 
@@ -145,12 +148,16 @@ func (s *ExplorationStore) AddNode(kind string, payload map[string]any, priority
 	var id int64
 	if err := tx.QueryRow(`
 INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
-VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-		s.expID, kind, string(raw), priority, state, origin).Scan(&id); err != nil {
+SELECT id, $2, $3::jsonb, $4::int, $5, $6 FROM explorations WHERE id=$1 AND space_id=$7
+RETURNING id`,
+		s.expID, kind, string(raw), priority, state, origin, s.SpaceID()).Scan(&id); err != nil {
 		return 0, err
 	}
 	for _, a := range anchors {
-		if _, err := tx.Exec(`INSERT INTO exploration_anchors(node_id, asset_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, id, a); err != nil {
+		var anchorID int64
+		if err := tx.QueryRow(`INSERT INTO exploration_anchors(node_id, asset_id)
+ SELECT $1,id FROM assets WHERE id=$2 AND space_id=$3
+ ON CONFLICT (node_id, asset_id) DO UPDATE SET asset_id=EXCLUDED.asset_id RETURNING asset_id`, id, a, s.SpaceID()).Scan(&anchorID); err != nil {
 			return 0, err
 		}
 	}
@@ -176,7 +183,7 @@ func (s *ExplorationStore) AddGoal(payload map[string]any, origin string) (int64
 // under the old 'begin' root, or none yet).
 func (s *ExplorationStore) OriginFactID() (int64, error) {
 	var id int64
-	err := s.db.QueryRow(`SELECT id FROM exploration_nodes WHERE exploration_id=$1 AND kind='fact' AND state='origin' ORDER BY id LIMIT 1`, s.expID).Scan(&id)
+	err := s.db.QueryRow(`SELECT id FROM exploration_nodes WHERE exploration_id=(SELECT id FROM explorations WHERE id=$1 AND space_id=$2) AND kind='fact' AND state='origin' ORDER BY id LIMIT 1`, s.expID, s.SpaceID()).Scan(&id)
 	if err == sql.ErrNoRows {
 		return 0, nil
 	}
@@ -184,29 +191,49 @@ func (s *ExplorationStore) OriginFactID() (int64, error) {
 }
 
 // Anchor records a node→asset reference edge (many-to-many): it captures which
-// global assets an exploration node touched, as lineage/provenance. The asset
-// graph itself is global and shared — anchoring no longer gates visibility (any
-// task may read any asset via search); it only preserves the reasoning trail.
+// assets in the same space an exploration node touched, as lineage/provenance.
 // Idempotent.
 func (s *ExplorationStore) Anchor(nodeID, assetID int64) error {
 	if nodeID <= 0 || assetID <= 0 {
 		return nil
 	}
-	_, err := s.db.Exec(`INSERT INTO exploration_anchors(node_id, asset_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, nodeID, assetID)
+	var allowed bool
+	err := s.db.QueryRow(`WITH endpoint AS (
+  SELECT n.id FROM exploration_nodes n JOIN explorations e ON e.id=n.exploration_id
+  WHERE n.id=$1 AND e.id=$3 AND e.space_id=$4
+   AND EXISTS (SELECT 1 FROM assets WHERE id=$2 AND space_id=$4)
+ ), inserted AS (
+  INSERT INTO exploration_anchors(node_id, asset_id)
+  SELECT id,$2::bigint FROM endpoint ON CONFLICT DO NOTHING
+ ) SELECT EXISTS (SELECT 1 FROM endpoint)`, nodeID, assetID, s.expID, s.SpaceID()).Scan(&allowed)
+	if err == nil && !allowed {
+		return sql.ErrNoRows
+	}
 	return err
 }
 
 // Link adds a typed exploration edge (idempotent).
 func (s *ExplorationStore) Link(from int64, rel string, to int64) error {
-	_, err := s.db.Exec(`
-INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id) VALUES ($1,$2,$3,$4)
-ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, from, rel, to)
+	var allowed bool
+	err := s.db.QueryRow(`WITH endpoints AS (
+  SELECT e.id AS exploration_id, src.id AS src_id, dst.id AS dst_id
+  FROM explorations e JOIN exploration_nodes src ON src.exploration_id=e.id
+                      JOIN exploration_nodes dst ON dst.exploration_id=e.id
+  WHERE e.id=$1 AND src.id=$2 AND dst.id=$4 AND e.space_id=$5
+ ), inserted AS (
+  INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id)
+  SELECT exploration_id,src_id,$3,dst_id FROM endpoints
+  ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING
+ ) SELECT EXISTS (SELECT 1 FROM endpoints)`, s.expID, from, rel, to, s.SpaceID()).Scan(&allowed)
+	if err == nil && !allowed {
+		return sql.ErrNoRows
+	}
 	return err
 }
 
 // SetNodeState updates any node's state (never deletes).
 func (s *ExplorationStore) SetNodeState(id int64, state string) error {
-	_, err := s.db.Exec(`UPDATE exploration_nodes SET state=$1 WHERE id=$2 AND exploration_id=$3`, state, id, s.expID)
+	_, err := s.db.Exec(`UPDATE exploration_nodes SET state=$1 WHERE id=$2 AND exploration_id=(SELECT id FROM explorations WHERE id=$3 AND space_id=$4)`, state, id, s.expID, s.SpaceID())
 	return err
 }
 
@@ -217,7 +244,7 @@ func (s *ExplorationStore) SetNodeState(id int64, state string) error {
 // forever in the UI. Workers re-run an intent from scratch, so reopening is safe.
 func (s *ExplorationStore) ResetRunningIntents() (int64, error) {
 	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='open', completed_at=NULL
-WHERE exploration_id=$1 AND kind='intent' AND state='running'`, s.expID)
+WHERE exploration_id=(SELECT id FROM explorations WHERE id=$1 AND space_id=$2) AND kind='intent' AND state='running'`, s.expID, s.SpaceID())
 	if err != nil {
 		return 0, err
 	}
@@ -230,7 +257,7 @@ func (s *ExplorationStore) SetIntentState(id int64, state string) error {
 	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
 	_, err := s.db.Exec(`UPDATE exploration_nodes
 SET state=$1, completed_at = CASE WHEN $4 THEN now() ELSE NULL END
-WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, id, s.expID, terminal)
+WHERE id=$2 AND exploration_id=(SELECT id FROM explorations WHERE id=$3 AND space_id=$5) AND kind='intent'`, state, id, s.expID, terminal, s.SpaceID())
 	return err
 }
 
@@ -264,7 +291,7 @@ func (s *ExplorationStore) ListByKind(kind string, limit int) ([]*Node, error) {
 		limit = 500
 	}
 	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
-WHERE exploration_id=$1 AND kind=$2 ORDER BY id DESC LIMIT $3`, s.expID, kind, limit)
+WHERE exploration_id=(SELECT id FROM explorations WHERE id=$1 AND space_id=$4) AND kind=$2 ORDER BY id DESC LIMIT $3`, s.expID, kind, limit, s.SpaceID())
 	if err != nil {
 		return nil, err
 	}
@@ -274,7 +301,7 @@ WHERE exploration_id=$1 AND kind=$2 ORDER BY id DESC LIMIT $3`, s.expID, kind, l
 
 // GetNode returns one node of this exploration by id (nil, nil if not found).
 func (s *ExplorationStore) GetNode(id int64) (*Node, error) {
-	n, err := scanNode(s.db.QueryRow(`SELECT `+nodeCols+` FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, id, s.expID))
+	n, err := scanNode(s.db.QueryRow(`SELECT `+nodeCols+` FROM exploration_nodes WHERE id=$1 AND exploration_id=(SELECT id FROM explorations WHERE id=$2 AND space_id=$3)`, id, s.expID, s.SpaceID()))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -286,7 +313,7 @@ func (s *ExplorationStore) Nodes(limit int) ([]*Node, error) {
 	if limit <= 0 {
 		limit = 2000
 	}
-	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes WHERE exploration_id=$1 ORDER BY id LIMIT $2`, s.expID, limit)
+	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes WHERE exploration_id=(SELECT id FROM explorations WHERE id=$1 AND space_id=$3) ORDER BY id LIMIT $2`, s.expID, limit, s.SpaceID())
 	if err != nil {
 		return nil, err
 	}
@@ -306,7 +333,7 @@ func (s *ExplorationStore) Edges(limit int) ([]Edge, error) {
 	if limit <= 0 {
 		limit = 5000
 	}
-	rows, err := s.db.Query(`SELECT src_id, rel, dst_id FROM exploration_edges WHERE exploration_id=$1 LIMIT $2`, s.expID, limit)
+	rows, err := s.db.Query(`SELECT src_id, rel, dst_id FROM exploration_edges WHERE exploration_id=(SELECT id FROM explorations WHERE id=$1 AND space_id=$3) LIMIT $2`, s.expID, limit, s.SpaceID())
 	if err != nil {
 		return nil, err
 	}
@@ -329,7 +356,7 @@ func (s *ExplorationStore) FindingIntents() (map[int64]int64, error) {
 	rows, err := s.db.Query(`SELECT e.dst_id, e.src_id
 FROM exploration_edges e
 JOIN exploration_nodes n ON n.id = e.dst_id AND n.exploration_id = e.exploration_id
-WHERE e.exploration_id=$1 AND e.rel=$2 AND n.kind='finding'`, s.expID, RelYields)
+WHERE e.exploration_id=(SELECT id FROM explorations WHERE id=$1 AND space_id=$3) AND e.rel=$2 AND n.kind='finding'`, s.expID, RelYields, s.SpaceID())
 	if err != nil {
 		return nil, err
 	}
@@ -351,8 +378,8 @@ func (s *ExplorationStore) Frontier(limit int) ([]*Node, error) {
 		limit = 50
 	}
 	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
-WHERE exploration_id=$1 AND kind='intent' AND state='open'
-ORDER BY priority DESC, id ASC LIMIT $2`, s.expID, limit)
+WHERE exploration_id=(SELECT id FROM explorations WHERE id=$1 AND space_id=$3) AND kind='intent' AND state='open'
+ORDER BY priority DESC, id ASC LIMIT $2`, s.expID, limit, s.SpaceID())
 	if err != nil {
 		return nil, err
 	}
@@ -363,7 +390,7 @@ ORDER BY priority DESC, id ASC LIMIT $2`, s.expID, limit)
 // ClaimIntent atomically moves an open intent to running. Returns true if claimed.
 func (s *ExplorationStore) ClaimIntent(id int64, owner string) (bool, error) {
 	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='running', owner=$1
-WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`, owner, id, s.expID)
+WHERE id=$2 AND exploration_id=(SELECT id FROM explorations WHERE id=$3 AND space_id=$4) AND kind='intent' AND state='open'`, owner, id, s.expID, s.SpaceID())
 	if err != nil {
 		return false, err
 	}
@@ -373,7 +400,7 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`, owner, id
 
 // Stats returns node counts grouped by kind (for dashboard).
 func (s *ExplorationStore) Stats() (map[string]int, error) {
-	rows, err := s.db.Query(`SELECT kind, count(*) FROM exploration_nodes WHERE exploration_id=$1 GROUP BY kind`, s.expID)
+	rows, err := s.db.Query(`SELECT kind, count(*) FROM exploration_nodes WHERE exploration_id=(SELECT id FROM explorations WHERE id=$1 AND space_id=$2) GROUP BY kind`, s.expID, s.SpaceID())
 	if err != nil {
 		return nil, err
 	}
@@ -397,9 +424,11 @@ func (s *ExplorationStore) AppendActivity(a Activity) (int64, error) {
 	var id int64
 	err := s.db.QueryRow(`
 INSERT INTO activity(exploration_id, node_id, worker, kind, tool, tool_use_id, is_error, summary, detail, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
-VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),NULLIF($6,''),$7,NULLIF($8,''),NULLIF($9,''),$10,$11,$12,$13)
+SELECT e.id,$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),NULLIF($6,''),$7::boolean,NULLIF($8,''),NULLIF($9,''),$10::int,$11::int,$12::int,$13::int
+FROM explorations e WHERE e.id=$1 AND e.space_id=$14
+AND ($2::bigint IS NULL OR EXISTS (SELECT 1 FROM exploration_nodes WHERE id=$2 AND exploration_id=e.id))
 RETURNING id`, s.expID, a.NodeID, utf8Clean(a.Worker), utf8Clean(a.Kind), utf8Clean(a.Tool), utf8Clean(a.ToolUseID), a.IsError, utf8Clean(a.Summary), utf8Clean(a.Detail),
-		a.InputTokens, a.OutputTokens, a.CacheReadTokens, a.CacheWriteTokens).Scan(&id)
+		a.InputTokens, a.OutputTokens, a.CacheReadTokens, a.CacheWriteTokens, s.SpaceID()).Scan(&id)
 	return id, err
 }
 
@@ -410,7 +439,7 @@ func (s *ExplorationStore) TokenTotal() (TokenUsage, error) {
 	err := s.db.QueryRow(`SELECT
 		COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
 		COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0)
-	FROM activity WHERE exploration_id=$1 AND kind='result'`, s.expID).
+	FROM activity WHERE exploration_id=(SELECT id FROM explorations WHERE id=$1 AND space_id=$2) AND kind='result'`, s.expID, s.SpaceID()).
 		Scan(&u.InputTokens, &u.OutputTokens, &u.CacheReadTokens, &u.CacheWriteTokens)
 	return u, err
 }
@@ -422,7 +451,8 @@ func (d *DB) TokenTotalsAll() (map[int64]TokenUsage, error) {
 	rows, err := d.Query(`SELECT exploration_id,
 		COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
 		COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0)
-	FROM activity WHERE kind='result' GROUP BY exploration_id`)
+	FROM activity a JOIN explorations e ON e.id=a.exploration_id
+ WHERE a.kind='result' AND e.space_id=$1 GROUP BY exploration_id`, d.SpaceID())
 	if err != nil {
 		return nil, err
 	}
@@ -444,7 +474,8 @@ func (d *DB) TokenTotalsAll() (map[int64]TokenUsage, error) {
 // Persisted (unlike Engine.LastActivity's in-memory map), so it survives restarts
 // and gives终态任务 a stable "ran until" time for computing run duration.
 func (d *DB) LastActivityAll() (map[int64]int64, error) {
-	rows, err := d.Query(`SELECT exploration_id, EXTRACT(EPOCH FROM MAX(created_at))::bigint FROM activity GROUP BY exploration_id`)
+	rows, err := d.Query(`SELECT exploration_id, EXTRACT(EPOCH FROM MAX(a.created_at))::bigint
+ FROM activity a JOIN explorations e ON e.id=a.exploration_id WHERE e.space_id=$1 GROUP BY exploration_id`, d.SpaceID())
 	if err != nil {
 		return nil, err
 	}
@@ -469,10 +500,10 @@ func (d *DB) GoalCountsAll() (map[int64]GoalCounts, error) {
 	rows, err := d.Query(`
 		SELECT exploration_id,
 		       COUNT(*) AS total,
-		       COUNT(*) FILTER (WHERE state = 'met') AS met
-		FROM exploration_nodes
-		WHERE kind = 'goal'
-		GROUP BY exploration_id`)
+		       COUNT(*) FILTER (WHERE n.state = 'met') AS met
+		FROM exploration_nodes n JOIN explorations e ON e.id=n.exploration_id
+		WHERE n.kind = 'goal' AND e.space_id=$1
+		GROUP BY exploration_id`, d.SpaceID())
 	if err != nil {
 		return nil, err
 	}
@@ -495,8 +526,8 @@ func (s *ExplorationStore) TokenStatsByWorker() ([]TokenUsage, error) {
 	rows, err := s.db.Query(`SELECT COALESCE(worker,''),
 		COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
 		COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0)
-	FROM activity WHERE exploration_id=$1 AND kind='result'
-	GROUP BY worker ORDER BY worker`, s.expID)
+	FROM activity WHERE exploration_id=(SELECT id FROM explorations WHERE id=$1 AND space_id=$2) AND kind='result'
+	GROUP BY worker ORDER BY worker`, s.expID, s.SpaceID())
 	if err != nil {
 		return nil, err
 	}
@@ -523,10 +554,10 @@ func (s *ExplorationStore) ActivityList(nodeID *int64, sinceID int64, limit int)
 	const cols = `id, node_id, COALESCE(worker,''), COALESCE(kind,''), COALESCE(tool,''), COALESCE(tool_use_id,''), is_error, COALESCE(summary,''), created_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens`
 	if nodeID != nil {
 		rows, err = s.db.Query(`SELECT `+cols+`
-FROM activity WHERE exploration_id=$1 AND node_id=$2 AND id>$3 ORDER BY id LIMIT $4`, s.expID, *nodeID, sinceID, limit)
+FROM activity WHERE exploration_id=(SELECT id FROM explorations WHERE id=$1 AND space_id=$5) AND node_id=$2 AND id>$3 ORDER BY id LIMIT $4`, s.expID, *nodeID, sinceID, limit, s.SpaceID())
 	} else {
 		rows, err = s.db.Query(`SELECT `+cols+`
-FROM activity WHERE exploration_id=$1 AND id>$2 ORDER BY id LIMIT $3`, s.expID, sinceID, limit)
+FROM activity WHERE exploration_id=(SELECT id FROM explorations WHERE id=$1 AND space_id=$4) AND id>$2 ORDER BY id LIMIT $3`, s.expID, sinceID, limit, s.SpaceID())
 	}
 	if err != nil {
 		return nil, sinceID, err
@@ -580,7 +611,7 @@ func (s *ExplorationStore) ActivityReplay(sinceID int64, limit int) ([]Activity,
 	byID := map[int64]Activity{}
 	// (1) most-recent `limit` steps overall — DESC+LIMIT then the caller sorts asc.
 	recent, err := s.db.Query(`SELECT `+activityCols+`
-FROM activity WHERE exploration_id=$1 AND id>$2 ORDER BY id DESC LIMIT $3`, s.expID, sinceID, limit)
+FROM activity WHERE exploration_id=(SELECT id FROM explorations WHERE id=$1 AND space_id=$4) AND id>$2 ORDER BY id DESC LIMIT $3`, s.expID, sinceID, limit, s.SpaceID())
 	if err != nil {
 		return nil, sinceID, err
 	}
@@ -590,7 +621,7 @@ FROM activity WHERE exploration_id=$1 AND id>$2 ORDER BY id DESC LIMIT $3`, s.ex
 	// (2) most-recent `limit` main-agent steps — guarantees the conversation is present
 	//     even when it is older than the overall recent window.
 	conv, err := s.db.Query(`SELECT `+activityCols+`
-FROM activity WHERE exploration_id=$1 AND id>$2 AND worker='mainagent' ORDER BY id DESC LIMIT $3`, s.expID, sinceID, limit)
+FROM activity WHERE exploration_id=(SELECT id FROM explorations WHERE id=$1 AND space_id=$4) AND id>$2 AND worker='mainagent' ORDER BY id DESC LIMIT $3`, s.expID, sinceID, limit, s.SpaceID())
 	if err != nil {
 		return nil, sinceID, err
 	}
@@ -612,7 +643,7 @@ FROM activity WHERE exploration_id=$1 AND id>$2 AND worker='mainagent' ORDER BY 
 // ActivityDetail lazily returns the full detail blob for one step.
 func (s *ExplorationStore) ActivityDetail(id int64) (string, error) {
 	var d sql.NullString
-	err := s.db.QueryRow(`SELECT detail FROM activity WHERE id=$1 AND exploration_id=$2`, id, s.expID).Scan(&d)
+	err := s.db.QueryRow(`SELECT detail FROM activity WHERE id=$1 AND exploration_id=(SELECT id FROM explorations WHERE id=$2 AND space_id=$3)`, id, s.expID, s.SpaceID()).Scan(&d)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}
@@ -645,8 +676,8 @@ func (s *ExplorationStore) ActivityTrace(nodeID int64, limit int) ([]Activity, e
 		limit = 500
 	}
 	rows, err := s.db.Query(`SELECT `+traceCols+`
-FROM activity WHERE exploration_id=$1 AND node_id=$2 AND kind NOT IN ('thinking','usage')
-ORDER BY id LIMIT $3`, s.expID, nodeID, limit)
+FROM activity WHERE exploration_id=(SELECT id FROM explorations WHERE id=$1 AND space_id=$4) AND node_id=$2 AND kind NOT IN ('thinking','usage')
+ORDER BY id LIMIT $3`, s.expID, nodeID, limit, s.SpaceID())
 	if err != nil {
 		return nil, err
 	}
@@ -667,12 +698,12 @@ func (s *ExplorationStore) ActivityTraceSearch(nodeID *int64, q string, limit in
 	var err error
 	if nodeID != nil {
 		rows, err = s.db.Query(`SELECT `+traceCols+`
-FROM activity WHERE exploration_id=$1 AND node_id=$2 AND kind NOT IN ('thinking','usage')
-AND (summary ILIKE $3 OR detail ILIKE $3) ORDER BY id LIMIT $4`, s.expID, *nodeID, like, limit)
+FROM activity WHERE exploration_id=(SELECT id FROM explorations WHERE id=$1 AND space_id=$5) AND node_id=$2 AND kind NOT IN ('thinking','usage')
+AND (summary ILIKE $3 OR detail ILIKE $3) ORDER BY id LIMIT $4`, s.expID, *nodeID, like, limit, s.SpaceID())
 	} else {
 		rows, err = s.db.Query(`SELECT `+traceCols+`
-FROM activity WHERE exploration_id=$1 AND node_id IS NOT NULL AND kind NOT IN ('thinking','usage')
-AND (summary ILIKE $2 OR detail ILIKE $2) ORDER BY id LIMIT $3`, s.expID, like, limit)
+FROM activity WHERE exploration_id=(SELECT id FROM explorations WHERE id=$1 AND space_id=$4) AND node_id IS NOT NULL AND kind NOT IN ('thinking','usage')
+AND (summary ILIKE $2 OR detail ILIKE $2) ORDER BY id LIMIT $3`, s.expID, like, limit, s.SpaceID())
 	}
 	if err != nil {
 		return nil, err
@@ -689,14 +720,14 @@ func (s *ExplorationStore) ActivityByIDs(ids []int64) ([]Activity, error) {
 		return nil, nil
 	}
 	ph := make([]string, len(ids))
-	args := make([]any, len(ids)+1)
-	args[0] = s.expID
+	args := make([]any, len(ids)+2)
+	args[0], args[1] = s.expID, s.SpaceID()
 	for i, id := range ids {
-		ph[i] = fmt.Sprintf("$%d", i+2)
-		args[i+1] = id
+		ph[i] = fmt.Sprintf("$%d", i+3)
+		args[i+2] = id
 	}
 	rows, err := s.db.Query(`SELECT id, node_id, COALESCE(kind,''), COALESCE(tool,''), is_error, COALESCE(detail,'')
-FROM activity WHERE exploration_id=$1 AND kind<>'thinking' AND id IN (`+strings.Join(ph, ",")+`) ORDER BY id`, args...)
+FROM activity WHERE exploration_id=(SELECT id FROM explorations WHERE id=$1 AND space_id=$2) AND kind<>'thinking' AND id IN (`+strings.Join(ph, ",")+`) ORDER BY id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -716,11 +747,172 @@ FROM activity WHERE exploration_id=$1 AND kind<>'thinking' AND id IN (`+strings.
 // persists across task deletion (task_id / node_id become NULL when the task or
 // exploration node is deleted). taskID and nodeID may be 0 (stored as NULL).
 func (s *ExplorationStore) AddStandaloneFinding(taskID, nodeID int64, vulnclass, severity, summary, evidence, worker string, assetIDs []int64) (int64, error) {
-	return s.db.AddFinding(taskID, nodeID, vulnclass, severity, summary, evidence, worker, assetIDs)
+	return s.db.addFinding(&s.expID, taskID, nodeID, vulnclass, severity, summary, evidence, worker, assetIDs)
 }
 
 // SetFindingReproduction stores the agent-captured structured reproduction recipe onto
 // the standalone finding row (by node id). Written inline by report_finding.
 func (s *ExplorationStore) SetFindingReproduction(nodeID int64, repro json.RawMessage) error {
-	return s.db.SetFindingReproduction(nodeID, repro)
+	return s.db.setFindingReproduction(&s.expID, nodeID, repro)
+}
+
+// AnchoredAssets 返回某条意图（或任意节点）锚定的资产 id 列表。
+// worker 收尾时用它把"这条意图测过哪些资产"批量标记 reviewed。
+func (s *ExplorationStore) AnchoredAssets(nodeID int64) ([]int64, error) {
+	rows, err := s.db.Query(`
+		SELECT a.asset_id FROM exploration_anchors a
+		JOIN assets s ON s.id = a.asset_id AND s.space_id = $2
+		WHERE a.node_id = $1 ORDER BY a.asset_id`, nodeID, s.SpaceID())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// Primitive 是一条「利用原语」：从事实里提炼出的、可直接复用于攻击别处的原料
+// （凭据 / token / 可写路径 / SSRF 入口 / 上传绕过…）。这是"认 A 打 B"的地基。
+type Primitive struct {
+	NodeID int64  `json:"node_id"`
+	Type   string `json:"type"`
+	Value  string `json:"value,omitempty"`
+	Host   string `json:"host,omitempty"`
+	Fact   string `json:"fact,omitempty"` // 来源事实摘要
+}
+
+// PrimitiveCount 返回本空间利用原语总数与最近几条。
+func (s *ExplorationStore) PrimitiveCount(recent int) (int, []Primitive, error) {
+	if recent <= 0 {
+		recent = 5
+	}
+	var total int
+	// 带空间校验：exploration_id 全局唯一，但句柄可能被传入别的空间的 id
+	// （历史上出过跨空间串数据事故），这里把"只能读本空间"写成 SQL 约束而不是约定。
+	if err := s.db.QueryRow(`SELECT count(*) FROM exploration_nodes
+		WHERE exploration_id=$1 AND kind='fact' AND payload ? 'primitive'
+		  AND EXISTS (SELECT 1 FROM explorations e WHERE e.id=$1 AND e.space_id=$2)`,
+		s.expID, s.SpaceID()).Scan(&total); err != nil {
+		return 0, nil, err
+	}
+	if total == 0 {
+		return 0, nil, nil
+	}
+	list, err := s.ListPrimitives("", recent)
+	return total, list, err
+}
+
+// ListPrimitives 按类型查询利用原语（type 为空=全部）。
+func (s *ExplorationStore) ListPrimitives(typ string, limit int) ([]Primitive, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	args := []any{s.expID, s.SpaceID()}
+	w := `exploration_id=$1 AND kind='fact' AND payload ? 'primitive'
+		AND EXISTS (SELECT 1 FROM explorations e WHERE e.id=$1 AND e.space_id=$2)`
+	if strings.TrimSpace(typ) != "" {
+		args = append(args, typ)
+		w += fmt.Sprintf(" AND payload->'primitive'->>'type'=$%d", len(args))
+	}
+	args = append(args, limit)
+	rows, err := s.db.Query(`SELECT id, payload FROM exploration_nodes WHERE `+w+
+		fmt.Sprintf(" ORDER BY id DESC LIMIT $%d", len(args)), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Primitive
+	for rows.Next() {
+		var id int64
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, err
+		}
+		var p map[string]any
+		if json.Unmarshal(raw, &p) != nil {
+			continue
+		}
+		prim, ok := p["primitive"].(map[string]any)
+		if !ok {
+			continue
+		}
+		item := Primitive{NodeID: id}
+		item.Type, _ = prim["type"].(string)
+		item.Value, _ = prim["value"].(string)
+		item.Host, _ = prim["host"].(string)
+		item.Fact, _ = p["summary"].(string)
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// IntentPhaseCounts 按 stage/phase 统计意图（R4 阶段核算）。
+//
+// 目的：暴露"重打轻验"的结构性偏差——实测任务 15 里 xscan_xss: xss_verify = 32:3，
+// 意图几乎全在 attack/recon，verify 阶段严重不足，planer 却无从得知。
+// phase 存在 intent payload 的 phase 字段；未标注的归入 unlabeled。
+func (s *ExplorationStore) IntentPhaseCounts() (map[string]int, error) {
+	rows, err := s.db.Query(`SELECT COALESCE(NULLIF(payload->>'phase',''),NULLIF(payload->>'stage',''),'unlabeled') AS ph, count(*)
+		FROM exploration_nodes
+		WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running')
+		  AND EXISTS (SELECT 1 FROM explorations e WHERE e.id=$1 AND e.space_id=$2)
+		GROUP BY 1`, s.expID, s.SpaceID())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var ph string
+		var n int
+		if err := rows.Scan(&ph, &n); err != nil {
+			return nil, err
+		}
+		out[ph] = n
+	}
+	return out, rows.Err()
+}
+
+// TokenUsageBySpace 按空间汇总 token 消耗（任务 run + 对话 run），跨全部空间一次查完。
+//
+// 为什么需要：TokenTotalsAll 只覆盖"当前空间的任务"，看板要的是"所有空间加起来烧了多少"。
+// 两类消耗必须一起算——对话(chat)同样走 LLM，只统计任务会系统性低估真实用量
+// （仪表盘早就把两者合并了，总览不能另立一套口径）。
+// 全量聚合：不带 space 过滤，由调用方（总览接口）本身是跨空间视角。
+func (d *DB) TokenUsageBySpace() (map[int64]TokenUsage, error) {
+	rows, err := d.Query(`
+		SELECT space_id,
+		       COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+		       COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0)
+		FROM (
+			SELECT e.space_id, a.input_tokens, a.output_tokens, a.cache_read_tokens, a.cache_write_tokens
+			  FROM activity a JOIN explorations e ON e.id = a.exploration_id
+			 WHERE a.kind = 'result'
+			UNION ALL
+			SELECT c.space_id, ca.input_tokens, ca.output_tokens, ca.cache_read_tokens, ca.cache_write_tokens
+			  FROM conversation_activities ca JOIN conversations c ON c.id = ca.conversation_id
+			 WHERE ca.kind = 'result'
+		) u
+		GROUP BY space_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]TokenUsage{}
+	for rows.Next() {
+		var sid int64
+		var u TokenUsage
+		if err := rows.Scan(&sid, &u.InputTokens, &u.OutputTokens, &u.CacheReadTokens, &u.CacheWriteTokens); err != nil {
+			return nil, err
+		}
+		out[sid] = u
+	}
+	return out, rows.Err()
 }

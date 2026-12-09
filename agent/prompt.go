@@ -2,7 +2,9 @@ package agent
 
 import (
 	"bytes"
+	"strings"
 	"text/template"
+	"time"
 )
 
 // PromptOverride, if set, returns the stored system-prompt template for an agent
@@ -18,6 +20,41 @@ type PlannerVars struct{ Goal, Scope, AssetSummary, Now string }
 type WorkerVars struct{ ProxyAddr, WorkerName string }
 type MainVars struct{ Goal, AssetSummary, FindingsSummary string }
 type GoalsVars struct{ EngagementDescription, Now string }
+
+// promptParts 组装某 agent 的完整系统提示词并**拆成两段**：
+// body = 可编辑正文（段 [A]），tail = 代码固定追加段（流量/产物规约/XSS/批量/知识库…）。
+// 运行期与后台"生效预览"共用这一个函数，避免预览与实际下发的内容漂移。
+func promptParts(agentKey, workDir, proxyAddr, goal string) (body, tail string) {
+	switch agentKey {
+	case "worker":
+		body = renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr})
+		tail = workerTrafficBlock(proxyAddr) + artifactSpec(workDir) + workerArtifactSubdir +
+			workerXSSBlock + workerBatchBlock + workerKnowledgeBlock
+	case "planner":
+		// Now 只放日期：模板若引用 {{.Now}} 也不应因为"秒级时间"破坏缓存前缀。
+		body = renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, Now: time.Now().Format("2006-01-02")})
+		tail = artifactSpec(workDir) + plannerXSSBlock + plannerGoalBlock
+	case "mainagent":
+		body = renderSystem("mainagent", mainAgentDefaultTmpl, MainVars{Goal: goal})
+		tail = artifactSpec(workDir)
+	default:
+		body = renderSystem(agentKey, DefaultAssistantPrompt, chatVars{})
+		tail = chatWorkDirSpec(workDir)
+	}
+	return body, tail
+}
+
+// PreviewSystemPrompt 是后台"生效预览"的入口：返回该 agent 会真正下发的正文与固定段。
+// 与运行期完全一致（同一个 promptParts），区别只是变量用占位值渲染。
+func PreviewSystemPrompt(agentKey, workDir, proxyAddr, goal string) (body, tail string) {
+	if strings.TrimSpace(goal) == "" {
+		goal = "（示例）对目标 example.com 做一次授权渗透测试"
+	}
+	if strings.TrimSpace(workDir) == "" {
+		workDir = "<工作目录>"
+	}
+	return promptParts(agentKey, workDir, proxyAddr, goal)
+}
 
 // renderSystem returns the rendered system-prompt BODY (段 [A]) for agentKey.
 // Precedence: the DB-stored template (if any) over the built-in default template

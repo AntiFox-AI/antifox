@@ -6,12 +6,12 @@ import (
 	"path/filepath"
 	"time"
 
+	"antifox/db"
 	"antifox/engine/agentcore"
 	"antifox/engine/llm"
 	"antifox/engine/permission"
 	actool "antifox/engine/tool"
 	"antifox/engine/transcript"
-	"antifox/db"
 	"antifox/guard"
 )
 
@@ -31,10 +31,19 @@ type ChatAgent struct {
 	proxyCACert string
 	webSearch   WebSearchOpts
 	guard       *guard.Guard // optional; nil disables intercept hooks for chat
+	maxTokens   int          // 单次回复输出上限(0=不发送，走网关默认)
+	nonStream   bool         // true=非流式单包请求(SSE 不稳的网关)
 }
 
 func NewChatAgent(prov llm.Provider, model, workDir string, tx *transcript.Store, window int) *ChatAgent {
 	return &ChatAgent{prov: prov, model: model, workDir: workDir, tx: tx, window: window}
+}
+
+// SetGeneration applies the LLM profile's generation knobs to chat too, so a
+// gateway that only works with stream:false (or needs a specific output cap)
+// behaves the same on the chat page as it does for planner/worker.
+func (c *ChatAgent) SetGeneration(maxTokens int, nonStreaming bool) {
+	c.maxTokens, c.nonStream = maxTokens, nonStreaming
 }
 
 // SetProxy points the chat agent's WebFetch/Bash at the recording proxy plus the
@@ -58,7 +67,8 @@ func chatWorkDirSpec(workDir string) string {
 // chatSystem renders the DB-managed prompt body for agentKey. Custom agents have
 // no per-key in-code default, so DefaultAssistantPrompt is the render fallback.
 func chatSystem(agentKey, workDir string) string {
-	return renderSystem(agentKey, DefaultAssistantPrompt, chatVars{}) + chatWorkDirSpec(workDir)
+	body, tail := promptParts(agentKey, workDir, "", "")
+	return body + tail
 }
 
 // chatVars carries no runtime variables today — a custom prompt referencing any
@@ -75,6 +85,14 @@ type chatVars struct{}
 // tool_use / tool_result / text / result), tagged with the agent key as the
 // worker lane.
 func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message string, maxTurns int, maxDuration time.Duration, webSearch bool, emit func(db.Activity)) (string, error) {
+	proxyAddr, proxyCACert, err := resolveSpaceProxy(ctx, c.proxyAddr, c.proxyCACert)
+	if err != nil {
+		return "", err
+	}
+	workDir := ResearchDir(c.workDir, SpaceFromContext(ctx))
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		return "", err
+	}
 	// gate the global web-search opts by this agent's own flag.
 	ws := c.webSearch
 	if !webSearch {
@@ -83,8 +101,10 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 
 	// Per-session working directory: <workDir>/sessions/<sessionID>/
 	// Isolates file writes across conversations, mirroring how workers use i<intentID>/.
-	sessionWorkDir := filepath.Join(c.workDir, "sessions", sessionID)
-	_ = os.MkdirAll(sessionWorkDir, 0o755)
+	sessionWorkDir := filepath.Join(workDir, "sessions", sessionID)
+	if err := os.MkdirAll(sessionWorkDir, 0o755); err != nil {
+		return "", err
+	}
 
 	// Pure assistant: DefaultTools as the base; AugmentTools layers in the key's
 	// visible skills/MCP and lets the DB tools table filter/override. DefaultTools
@@ -103,8 +123,8 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
 		EnableWebFetch:  true, // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
-		WebFetchProxy:   c.proxyAddr,
-		WebFetchCACert:  c.proxyCACert,
+		WebFetchProxy:   proxyAddr,
+		WebFetchCACert:  proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
 		EnableWebSearch:    ws.Enabled,
@@ -112,12 +132,14 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		BraveSearchAPIKey:  ws.BraveKey,
 		TavilySearchAPIKey: ws.TavilyKey,
 		WebSearchProxy:     ws.Proxy,
-		BashEnv:           proxyEnv(c.proxyAddr, c.proxyCACert), // Bash 子命令默认走代理+信任 CA
-		WorkingDir:        sessionWorkDir,
-		MaxTurns:          maxTurns,
-		MaxDuration:       maxDuration,
-		Compaction:        compactionConfig(c.window),
-		Todos:             actool.NewTodoStore(),
+		BashEnv:            proxyEnv(proxyAddr, proxyCACert), // Bash 子命令默认走代理+信任 CA
+		WorkingDir:         sessionWorkDir,
+		MaxTurns:           maxTurns,
+		MaxTokens:          c.maxTokens, // 0 = 不发送，走网关默认
+		NonStreaming:       c.nonStream, // 非流式单包(SSE 不稳的网关)
+		MaxDuration:        maxDuration,
+		Compaction:         compactionConfig(c.window),
+		Todos:              actool.NewTodoStore(),
 		// large tool output spills to cmd-output/ under the session dir.
 		// 截断上限用 SDK 默认(tool.Capture 的 30000 字符)。
 		ToolOutputDir: filepath.Join(sessionWorkDir, "cmd-output"),

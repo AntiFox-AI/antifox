@@ -15,6 +15,7 @@ import (
 )
 
 type KnowledgeDoc struct {
+	SpaceID   int64     `json:"space_id"`
 	ID        int64     `json:"id"`
 	Scope     string    `json:"scope"` // global | task
 	TaskID    *int64    `json:"task_id,omitempty"`
@@ -42,6 +43,7 @@ type KnowledgeConfig struct {
 
 // KnowledgeHit is one retrieved chunk (or doc, in keyword mode).
 type KnowledgeHit struct {
+	SpaceID  int64   `json:"space_id"`
 	DocID    int64   `json:"doc_id"`
 	Title    string  `json:"title"`
 	Category string  `json:"category"`
@@ -58,6 +60,7 @@ type KnowledgeChunkInsert struct {
 }
 
 type KnowledgeRetrievalLog struct {
+	SpaceID   int64     `json:"space_id"`
 	ID        int64     `json:"id"`
 	TaskID    *int64    `json:"task_id,omitempty"`
 	AgentKey  string    `json:"agent_key"`
@@ -156,24 +159,26 @@ func (d *DB) AddKnowledgeDoc(doc *KnowledgeDoc) (int64, error) {
 		bytes = int64(len(doc.Content))
 	}
 	var id int64
-	err := d.QueryRow(`INSERT INTO knowledge_docs (scope, task_id, category, title, content, source, file_name, bytes)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
-		scope, tid, strings.TrimSpace(doc.Category), strings.TrimSpace(doc.Title), doc.Content, source, doc.FileName, bytes).Scan(&id)
+	err := d.QueryRow(`INSERT INTO knowledge_docs (scope, task_id, category, title, content, source, file_name, bytes, space_id)
+        SELECT $1,$2,$3,$4,$5,$6,$7,$8::bigint,$9
+        WHERE $2::bigint IS NULL OR EXISTS (SELECT 1 FROM tasks WHERE id=$2 AND space_id=$9)
+        RETURNING id`,
+		scope, tid, strings.TrimSpace(doc.Category), strings.TrimSpace(doc.Title), doc.Content, source, doc.FileName, bytes, d.SpaceID()).Scan(&id)
 	return id, err
 }
 
 func (d *DB) UpdateKnowledgeDoc(id int64, category, title, content string) error {
-	_, err := d.Exec(`UPDATE knowledge_docs SET category=$2, title=$3, content=$4, bytes=$5, indexed=false, updated_at=now() WHERE id=$1`,
-		id, strings.TrimSpace(category), strings.TrimSpace(title), content, int64(len(content)))
+	_, err := d.Exec(`UPDATE knowledge_docs SET category=$2, title=$3, content=$4, bytes=$5, indexed=false, updated_at=now() WHERE id=$1 AND space_id=$6`,
+		id, strings.TrimSpace(category), strings.TrimSpace(title), content, int64(len(content)), d.SpaceID())
 	return err
 }
 
 func (d *DB) GetKnowledgeDoc(id int64) (*KnowledgeDoc, error) {
 	var doc KnowledgeDoc
 	var tid sql.NullInt64
-	err := d.QueryRow(`SELECT id, scope, task_id, category, title, content, source, file_name, bytes, indexed, created_at, updated_at
-		FROM knowledge_docs WHERE id=$1`, id).
-		Scan(&doc.ID, &doc.Scope, &tid, &doc.Category, &doc.Title, &doc.Content, &doc.Source, &doc.FileName, &doc.Bytes, &doc.Indexed, &doc.CreatedAt, &doc.UpdatedAt)
+	err := d.QueryRow(`SELECT id, space_id, scope, task_id, category, title, content, source, file_name, bytes, indexed, created_at, updated_at
+		FROM knowledge_docs WHERE id=$1 AND space_id=$2`, id, d.SpaceID()).
+		Scan(&doc.ID, &doc.SpaceID, &doc.Scope, &tid, &doc.Category, &doc.Title, &doc.Content, &doc.Source, &doc.FileName, &doc.Bytes, &doc.Indexed, &doc.CreatedAt, &doc.UpdatedAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -191,19 +196,19 @@ func (d *DB) GetKnowledgeDoc(id int64) (*KnowledgeDoc, error) {
 // scope="task"+taskID → that task only; taskID>0 with empty scope → global + that
 // task (what an agent sees); otherwise all. Content is omitted (use GetKnowledgeDoc).
 func (d *DB) ListKnowledgeDocs(scope string, taskID int64) ([]*KnowledgeDoc, error) {
-	var where string
-	var args []any
+	where := "WHERE space_id=$1"
+	args := []any{d.SpaceID()}
 	switch {
 	case scope == "global":
-		where = "WHERE scope='global'"
+		where += " AND scope='global'"
 	case scope == "task" && taskID > 0:
-		where = "WHERE scope='task' AND task_id=$1"
+		where += " AND scope='task' AND task_id=$2"
 		args = append(args, taskID)
 	case taskID > 0:
-		where = "WHERE scope='global' OR (scope='task' AND task_id=$1)"
+		where += " AND (scope='global' OR (scope='task' AND task_id=$2))"
 		args = append(args, taskID)
 	}
-	q := `SELECT id, scope, task_id, category, title, source, file_name, bytes, indexed, created_at, updated_at
+	q := `SELECT id, space_id, scope, task_id, category, title, source, file_name, bytes, indexed, created_at, updated_at
 		FROM knowledge_docs ` + where + ` ORDER BY scope, category, created_at DESC`
 	rows, err := d.Query(q, args...)
 	if err != nil {
@@ -214,7 +219,7 @@ func (d *DB) ListKnowledgeDocs(scope string, taskID int64) ([]*KnowledgeDoc, err
 	for rows.Next() {
 		var doc KnowledgeDoc
 		var tid sql.NullInt64
-		if err := rows.Scan(&doc.ID, &doc.Scope, &tid, &doc.Category, &doc.Title, &doc.Source, &doc.FileName, &doc.Bytes, &doc.Indexed, &doc.CreatedAt, &doc.UpdatedAt); err != nil {
+		if err := rows.Scan(&doc.ID, &doc.SpaceID, &doc.Scope, &tid, &doc.Category, &doc.Title, &doc.Source, &doc.FileName, &doc.Bytes, &doc.Indexed, &doc.CreatedAt, &doc.UpdatedAt); err != nil {
 			return nil, err
 		}
 		if tid.Valid {
@@ -228,7 +233,7 @@ func (d *DB) ListKnowledgeDocs(scope string, taskID int64) ([]*KnowledgeDoc, err
 	}
 	// Attach vector-chunk counts (best-effort; only when the semantic layer exists).
 	if d.KnowledgeVectorAvailable() && len(out) > 0 {
-		if cr, e := d.Query(`SELECT doc_id, count(*) FROM knowledge_chunks GROUP BY doc_id`); e == nil {
+		if cr, e := d.Query(`SELECT kc.doc_id, count(*) FROM knowledge_chunks kc JOIN knowledge_docs d ON d.id=kc.doc_id WHERE d.space_id=$1 GROUP BY kc.doc_id`, d.SpaceID()); e == nil {
 			counts := map[int64]int{}
 			for cr.Next() {
 				var id int64
@@ -247,17 +252,17 @@ func (d *DB) ListKnowledgeDocs(scope string, taskID int64) ([]*KnowledgeDoc, err
 }
 
 func (d *DB) DeleteKnowledgeDoc(id int64) error {
-	_, err := d.Exec(`DELETE FROM knowledge_docs WHERE id=$1`, id) // chunks cascade
+	_, err := d.Exec(`DELETE FROM knowledge_docs WHERE id=$1 AND space_id=$2`, id, d.SpaceID()) // chunks cascade
 	return err
 }
 
 // ListKnowledgeCategories returns distinct non-empty categories for the scope an
 // agent/user can see (global always; + the given task when taskID>0).
 func (d *DB) ListKnowledgeCategories(taskID int64) ([]string, error) {
-	q := `SELECT DISTINCT category FROM knowledge_docs WHERE category<>'' AND (scope='global'`
-	var args []any
+	q := `SELECT DISTINCT category FROM knowledge_docs WHERE space_id=$1 AND category<>'' AND (scope='global'`
+	args := []any{d.SpaceID()}
 	if taskID > 0 {
-		q += ` OR (scope='task' AND task_id=$1)`
+		q += ` OR (scope='task' AND task_id=$2)`
 		args = append(args, taskID)
 	}
 	q += `) ORDER BY category`
@@ -281,7 +286,7 @@ func (d *DB) ListKnowledgeCategories(taskID int64) ([]string, error) {
 func (d *DB) KnowledgeDocCount() (global int, task int, err error) {
 	err = d.QueryRow(`SELECT
 		count(*) FILTER (WHERE scope='global'),
-		count(*) FILTER (WHERE scope='task') FROM knowledge_docs`).Scan(&global, &task)
+		count(*) FILTER (WHERE scope='task') FROM knowledge_docs WHERE space_id=$1`, d.SpaceID()).Scan(&global, &task)
 	return
 }
 
@@ -295,6 +300,10 @@ func (d *DB) ReplaceKnowledgeChunks(docID int64, model string, dim int, chunks [
 		return err
 	}
 	defer tx.Rollback()
+	var ownedDocID int64
+	if err := tx.QueryRow(`SELECT id FROM knowledge_docs WHERE id=$1 AND space_id=$2 FOR UPDATE`, docID, d.SpaceID()).Scan(&ownedDocID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM knowledge_chunks WHERE doc_id=$1`, docID); err != nil {
 		return err
 	}
@@ -305,13 +314,13 @@ func (d *DB) ReplaceKnowledgeChunks(docID int64, model string, dim int, chunks [
 			return err
 		}
 	}
-	if _, err := tx.Exec(`UPDATE knowledge_docs SET indexed=true, updated_at=now() WHERE id=$1`, docID); err != nil {
+	if _, err := tx.Exec(`UPDATE knowledge_docs SET indexed=true, updated_at=now() WHERE id=$1 AND space_id=$2`, docID, d.SpaceID()); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// ClearKnowledgeChunks removes all chunks + marks all docs unindexed (reindex reset).
+// ClearKnowledgeChunks removes the space’s chunks and marks its docs unindexed (reindex reset).
 func (d *DB) ClearKnowledgeChunks() error {
 	if !d.KnowledgeVectorAvailable() {
 		return nil
@@ -321,10 +330,10 @@ func (d *DB) ClearKnowledgeChunks() error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`TRUNCATE knowledge_chunks`); err != nil {
+	if _, err := tx.Exec(`UPDATE knowledge_docs SET indexed=false WHERE space_id=$1`, d.SpaceID()); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE knowledge_docs SET indexed=false`); err != nil {
+	if _, err := tx.Exec(`DELETE FROM knowledge_chunks kc USING knowledge_docs d WHERE kc.doc_id=d.id AND d.space_id=$1`, d.SpaceID()); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -338,16 +347,16 @@ func (d *DB) SearchKnowledgeVector(queryVec []float32, model string, taskID int6
 		topK = 5
 	}
 	scopeClause := "(dc.scope='global'"
-	args := []any{vecLiteral(queryVec), model}
+	args := []any{vecLiteral(queryVec), model, d.SpaceID()}
 	if taskID > 0 {
-		scopeClause += " OR (dc.scope='task' AND dc.task_id=$3)"
+		scopeClause += " OR (dc.scope='task' AND dc.task_id=$4)"
 		args = append(args, taskID)
 	}
 	scopeClause += ")"
-	q := `SELECT dc.id, dc.title, dc.category, dc.scope, kc.content,
+	q := `SELECT dc.id, dc.space_id, dc.title, dc.category, dc.scope, kc.content,
 		1 - (kc.embedding <=> $1::vector) AS score
 		FROM knowledge_chunks kc JOIN knowledge_docs dc ON dc.id = kc.doc_id
-		WHERE kc.embed_model = $2 AND ` + scopeClause + `
+		WHERE kc.embed_model = $2 AND dc.space_id=$3 AND ` + scopeClause + `
 		ORDER BY kc.embedding <=> $1::vector
 		LIMIT ` + strconv.Itoa(topK)
 	rows, err := d.Query(q, args...)
@@ -366,16 +375,16 @@ func (d *DB) SearchKnowledgeKeyword(query string, taskID int64, topK int) ([]Kno
 	}
 	like := "%" + strings.TrimSpace(query) + "%"
 	scopeClause := "(scope='global'"
-	args := []any{like}
+	args := []any{like, d.SpaceID()}
 	if taskID > 0 {
-		scopeClause += " OR (scope='task' AND task_id=$2)"
+		scopeClause += " OR (scope='task' AND task_id=$3)"
 		args = append(args, taskID)
 	}
 	scopeClause += ")"
-	q := `SELECT id, title, category, scope, LEFT(content, 1200) AS content,
+	q := `SELECT id, space_id, title, category, scope, LEFT(content, 1200) AS content,
 		(CASE WHEN title ILIKE $1 THEN 1.0 WHEN category ILIKE $1 THEN 0.8 ELSE 0.5 END) AS score
 		FROM knowledge_docs
-		WHERE (title ILIKE $1 OR content ILIKE $1 OR category ILIKE $1) AND ` + scopeClause + `
+		WHERE space_id=$2 AND (title ILIKE $1 OR content ILIKE $1 OR category ILIKE $1) AND ` + scopeClause + `
 		ORDER BY score DESC, updated_at DESC
 		LIMIT ` + strconv.Itoa(topK)
 	rows, err := d.Query(q, args...)
@@ -390,7 +399,7 @@ func scanKnowledgeHits(rows *sql.Rows) ([]KnowledgeHit, error) {
 	out := []KnowledgeHit{}
 	for rows.Next() {
 		var h KnowledgeHit
-		if err := rows.Scan(&h.DocID, &h.Title, &h.Category, &h.Scope, &h.Content, &h.Score); err != nil {
+		if err := rows.Scan(&h.DocID, &h.SpaceID, &h.Title, &h.Category, &h.Scope, &h.Content, &h.Score); err != nil {
 			return nil, err
 		}
 		out = append(out, h)
@@ -410,16 +419,20 @@ func (d *DB) AddKnowledgeRetrievalLog(taskID int64, agentKey, query, scope, mode
 		ids = append(ids, strconv.FormatInt(id, 10))
 	}
 	arrLit := "{" + strings.Join(ids, ",") + "}" // ints only — safe to inline
-	_, _ = d.Exec(`INSERT INTO knowledge_retrieval_logs (task_id, agent_key, query, scope, mode, top_k, hits, doc_ids)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8::bigint[])`, tid, agentKey, query, scope, mode, topK, hits, arrLit)
+	_, _ = d.Exec(`INSERT INTO knowledge_retrieval_logs (task_id, agent_key, query, scope, mode, top_k, hits, doc_ids, space_id)
+        SELECT $1,$2,$3,$4,$5,$6::int,$7::int,$8::bigint[],$9
+        WHERE ($1::bigint IS NULL OR EXISTS (SELECT 1 FROM tasks WHERE id=$1 AND space_id=$9))
+          AND NOT EXISTS (SELECT 1 FROM unnest($8::bigint[]) AS doc(id)
+             WHERE NOT EXISTS (SELECT 1 FROM knowledge_docs d WHERE d.id=doc.id AND d.space_id=$9))`,
+		tid, agentKey, query, scope, mode, topK, hits, arrLit, d.SpaceID())
 }
 
 func (d *DB) ListKnowledgeRetrievalLogs(limit int) ([]*KnowledgeRetrievalLog, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := d.Query(`SELECT id, task_id, agent_key, query, scope, mode, top_k, hits, created_at
-		FROM knowledge_retrieval_logs ORDER BY created_at DESC LIMIT $1`, limit)
+	rows, err := d.Query(`SELECT id, space_id, task_id, agent_key, query, scope, mode, top_k, hits, created_at
+		FROM knowledge_retrieval_logs WHERE space_id=$2 ORDER BY created_at DESC LIMIT $1`, limit, d.SpaceID())
 	if err != nil {
 		return nil, err
 	}
@@ -428,7 +441,7 @@ func (d *DB) ListKnowledgeRetrievalLogs(limit int) ([]*KnowledgeRetrievalLog, er
 	for rows.Next() {
 		var l KnowledgeRetrievalLog
 		var tid sql.NullInt64
-		if err := rows.Scan(&l.ID, &tid, &l.AgentKey, &l.Query, &l.Scope, &l.Mode, &l.TopK, &l.Hits, &l.CreatedAt); err != nil {
+		if err := rows.Scan(&l.ID, &l.SpaceID, &tid, &l.AgentKey, &l.Query, &l.Scope, &l.Mode, &l.TopK, &l.Hits, &l.CreatedAt); err != nil {
 			return nil, err
 		}
 		if tid.Valid {

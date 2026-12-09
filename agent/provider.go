@@ -47,6 +47,20 @@ type Config struct {
 	// 会话 session id(从请求 ctx 读，见 transcript.WithSessionID)。供按 session 做提示缓存/
 	// 粘性路由的网关(如 opencode zen)。空=不发送。
 	SessionHeaderKey string
+	// 以下三项沿用 ARTEX 的生成参数语义：
+	// ThinkingType 独立控制思考开关：""=不发送(provider 默认)，"enabled"/"disabled"。
+	// ReasoningEffort 只控制强度；两者解耦。
+	ThinkingType string
+	// NonStreaming=true 时每次模型调用发 stream:false 单包请求（SSE 不稳的网关用），
+	// 代价是运行中看不到实时进度。零值=false 保持流式，与旧行为一致。
+	NonStreaming bool
+	// MaxTokens 单次回复输出上限；0=不发送，交给网关默认值。
+	MaxTokens int
+	// MaxTokensField 仅 openai 格式：""=max_tokens；"max_completion_tokens"=o 系列必需。
+	MaxTokensField string
+	// CustomHeaders 每次 LLM 请求都带的额外 HTTP 头（头名→头值）。在协议内建头之后应用，
+	// 因此同名会覆盖内建值；动态 SessionHeaderKey 在 transport 层更晚写入，冲突时它优先。
+	CustomHeaders map[string]string
 }
 
 // compaction window resolution bounds (in K tokens). Below the floor the
@@ -152,6 +166,13 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 		if c.Model == "" {
 			c.Model = "gpt-4o"
 		}
+	case "openai-responses":
+		c.Format = llm.FormatOpenAIResponses
+		// provider appends "/responses".
+		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/responses"), "/")
+		if c.Model == "" {
+			c.Model = "gpt-5"
+		}
 	default:
 		c.Format = llm.FormatAnthropic
 		// provider appends "/v1/messages".
@@ -163,12 +184,16 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 	return c
 }
 
-// Provider returns the short provider name ("anthropic"/"openai").
+// Provider returns the short provider name ("anthropic"/"openai"/"openai-responses").
 func (c Config) Provider() string {
-	if c.Format == llm.FormatOpenAI {
+	switch c.Format {
+	case llm.FormatOpenAI:
 		return "openai"
+	case llm.FormatOpenAIResponses:
+		return "openai-responses"
+	default:
+		return "anthropic"
 	}
-	return "anthropic"
 }
 
 // NewProvider builds an llm.Provider from the config. When a rate is set, the
@@ -176,18 +201,23 @@ func (c Config) Provider() string {
 // main agent (which share this provider) are bounded by one shared rate limit.
 func (c Config) NewProvider() (llm.Provider, error) {
 	lc := llm.Config{
-		Format:  c.Format,
-		BaseURL: c.BaseURL,
-		APIKey:  c.APIKey,
-		Model:   c.Model,
-		Proxy:   c.Proxy,
+		Format:         c.Format,
+		BaseURL:        c.BaseURL,
+		APIKey:         c.APIKey,
+		Model:          c.Model,
+		Proxy:          c.Proxy,
+		MaxTokensField: c.MaxTokensField,
+		CustomHeaders:  c.CustomHeaders,
 	}
-	// Derive the provider thinking params from the single UI selector:
-	//   "" → omit both (provider default); "off" → disable; else → enable + effort.
-	switch c.ReasoningEffort {
-	case "":
-		// leave both empty → omitted from the request
-	case "off":
+	// 思考参数：ThinkingType 显式优先（ARTEX 语义：开关与强度解耦）；
+	// 只填了 ReasoningEffort 时退回旧语义（"off"=关，其余=开+强度）。
+	switch {
+	case c.ThinkingType != "":
+		lc.ThinkingType = c.ThinkingType
+		lc.ReasoningEffort = c.ReasoningEffort
+	case c.ReasoningEffort == "":
+		// 两个都空 → 不发送，走 provider 默认
+	case c.ReasoningEffort == "off":
 		lc.ThinkingType = "disabled"
 	default:
 		lc.ThinkingType = "enabled"
@@ -256,12 +286,19 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	start := time.Now()
+	// 与运行时一致的生成参数：配置了 max_tokens 就用它（否则 32 只够回 "OK"），
+	// streaming=false 的网关这里也必须用非流式，否则"测试通过、实跑不通"。
+	maxTok := c.MaxTokens
+	if maxTok <= 0 {
+		maxTok = 32
+	}
 	_, err = agentcore.Run(ctx, agentcore.Options{
 		Provider:       prov,
 		SystemPrompt:   []string{"你是连接测试。只回复 OK，不要别的。"},
 		PermissionMode: acperm.ModeBypass,
 		MaxTurns:       1,
-		MaxTokens:      32,
+		MaxTokens:      maxTok,
+		NonStreaming:   c.NonStreaming,
 	}, "ping")
 	return time.Since(start), err
 }

@@ -117,6 +117,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 			r.Header.Set("x-api-key", p.cfg.APIKey)
 			r.Header.Set("anthropic-version", p.cfg.APIVersion)
 			r.Header.Set("accept", "text/event-stream")
+			ApplyCustomHeaders(r, p.cfg.CustomHeaders)
 		}, "anthropic")
 		if err != nil {
 			yield(StreamEvent{}, err)
@@ -164,6 +165,7 @@ func (p *anthropicProvider) Complete(ctx context.Context, req CompletionRequest)
 		r.Header.Set("x-api-key", p.cfg.APIKey)
 		r.Header.Set("anthropic-version", p.cfg.APIVersion)
 		r.Header.Set("accept", "application/json")
+		ApplyCustomHeaders(r, p.cfg.CustomHeaders)
 	}, "anthropic")
 	if err != nil {
 		return Message{}, "", Usage{}, err
