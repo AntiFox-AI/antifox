@@ -44,6 +44,9 @@ func openIsolatedTestDB(t *testing.T) *DB {
 	if err := d.InitAssetSpacesSchema(); err != nil {
 		t.Fatal(err)
 	}
+	if err := d.InitSpecialTestsSchema(); err != nil {
+		t.Fatal(err)
+	}
 	return d
 }
 

@@ -122,6 +122,12 @@ func Open(dsn string) (*DB, error) {
 		sqlDB.Close()
 		return nil, err
 	}
+	// 专项测试（任务空间）：独立表，不依赖空间/资产，最后创建即可。
+	if err := d.InitSpecialTestsSchema(); err != nil {
+		sqlDB.Exec(`SELECT pg_advisory_unlock(7337741001)`)
+		sqlDB.Close()
+		return nil, err
+	}
 	if err := d.seedBuiltins(); err != nil {
 		sqlDB.Exec(`SELECT pg_advisory_unlock(7337741001)`) //nolint:errcheck
 		sqlDB.Close()

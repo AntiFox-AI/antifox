@@ -108,6 +108,10 @@ func permissionForRequest(method, fullPath string) string {
 			return "task:write"
 		}
 		return crudPerm(method, "asset")
+	case strings.HasPrefix(p, "/special-tests"):
+		// 专项测试也归在资产运维：查看=asset:read，增改/收集=asset:write，删除=asset:delete。
+		// 脚本上传/执行属于宿主机代码执行，路由权限之外再在 handler 里用 isAdmin 收紧。
+		return crudPerm(method, "asset")
 	case strings.HasPrefix(p, "/llm"):
 		return crudPerm(method, "llm")
 	case strings.HasPrefix(p, "/agents"), strings.HasPrefix(p, "/triggers"), strings.HasPrefix(p, "/visibility"):

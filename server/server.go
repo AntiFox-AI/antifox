@@ -50,6 +50,10 @@ type Server struct {
 	// 作业状态是本进程内的（进度以 assets.xss_scanned_at 为真相），重启只丢日志。
 	xscan *XScanManager
 
+	// special 是「专项测试（任务空间）」的收集/检测执行器：独立于任务引擎，
+	// 工具逐 host 执行 POC，进度以 special_test_assets.status 为真相。
+	special *SpecialTestManager
+
 	// enrichJobs tracks async per-finding AI enrichment (「AI 分析」), keyed by
 	// exploration node id. Enrichment can be a multi-minute LLM generation for stored
 	// findings; running it as a background job (on s.ctx, not the request ctx) means a
@@ -146,6 +150,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string) *Serv
 		profAgents: map[int64]*profBundle{}, profChatAgents: map[int64]*agent.ChatAgent{}, reportJobs: map[string]*reportJob{},
 		enrichJobs: map[int64]*enrichJob{}, provCache: map[int64]llm.Provider{}}
 	s.xscan = newXScanManager(s)
+	s.special = newSpecialTestManager(s)
 	s.loginLimiter = newLoginLimiter()
 	s.llmHealth = newLLMHealthRegistry(m.pg) // process-wide LLM circuit breaker (restores cooling windows)
 	// 多用户 RBAC：首启迁移旧单用户密码为内置 admin + 播种角色/权限（幂等）。
@@ -709,6 +714,35 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/xscan/verify/status", s.xscanVerifyStatus)
 	mux.HandleFunc("GET /api/xscan/verify/models", s.xscanVerifyModels)
 	mux.HandleFunc("POST /api/xscan/verify/models", s.xscanVerifySetModel)
+
+	// 专项测试（任务空间）：独立于研究空间的 POC 批量资产复测。
+	mux.HandleFunc("GET /api/special-tests", s.listSpecialTests)
+	mux.HandleFunc("POST /api/special-tests", s.createSpecialTest)
+	mux.HandleFunc("GET /api/special-tests/plugins", s.specialTestPlugins)
+	mux.HandleFunc("GET /api/special-tests/{id}", s.getSpecialTest)
+	mux.HandleFunc("PUT /api/special-tests/{id}", s.updateSpecialTest)
+	mux.HandleFunc("DELETE /api/special-tests/{id}", s.deleteSpecialTest)
+	mux.HandleFunc("POST /api/special-tests/{id}/collect", s.startSpecialCollect)
+	mux.HandleFunc("GET /api/special-tests/{id}/collect/status", s.specialCollectStatus)
+	mux.HandleFunc("POST /api/special-tests/{id}/collect/stop", s.stopSpecialCollect)
+	mux.HandleFunc("GET /api/special-tests/{id}/collect/candidates", s.listSpecialCandidates)
+	mux.HandleFunc("POST /api/special-tests/{id}/collect/confirm", s.confirmSpecialCandidates)
+	mux.HandleFunc("POST /api/special-tests/{id}/assets/import", s.importSpecialAssets)
+	mux.HandleFunc("GET /api/special-tests/{id}/assets", s.listSpecialAssets)
+	mux.HandleFunc("DELETE /api/special-tests/{id}/assets", s.deleteSpecialAssets)
+	mux.HandleFunc("GET /api/special-tests/{id}/poc", s.getSpecialPOC)
+	mux.HandleFunc("PUT /api/special-tests/{id}/poc", s.saveSpecialPOC)
+	mux.HandleFunc("POST /api/special-tests/{id}/poc/upload", s.uploadSpecialPOC)
+	mux.HandleFunc("POST /api/special-tests/{id}/poc/test", s.testSpecialPOC)
+	mux.HandleFunc("POST /api/special-tests/{id}/run", s.startSpecialScan)
+	mux.HandleFunc("POST /api/special-tests/{id}/stop", s.stopSpecialScan)
+	mux.HandleFunc("GET /api/special-tests/{id}/status", s.specialTestStatus)
+	mux.HandleFunc("GET /api/special-tests/{id}/results", s.listSpecialResults)
+	mux.HandleFunc("GET /api/special-tests/{id}/runs", s.listSpecialRuns)
+	mux.HandleFunc("GET /api/special-tests/{id}/models", s.getSpecialModels)
+	mux.HandleFunc("POST /api/special-tests/{id}/models", s.setSpecialModel)
+	mux.HandleFunc("GET /api/special-tests/{id}/export", s.exportSpecialResults)
+	mux.HandleFunc("GET /api/special-tests/{id}/evidence", s.downloadSpecialEvidence)
 
 	// company system
 	mux.HandleFunc("GET /api/companies", s.listCompanies)

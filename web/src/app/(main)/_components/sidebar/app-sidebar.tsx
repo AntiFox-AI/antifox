@@ -96,6 +96,15 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
               </Link>
             </SidebarMenuButton>
           </SidebarMenuItem>
+          {/* 专项测试：按单个漏洞（POC）批量复测资产的任务空间，与研究空间平级。 */}
+          <SidebarMenuItem>
+            <SidebarMenuButton asChild>
+              <Link href="/special-tests">
+                <span>◐</span>
+                <span>专项测试</span>
+              </Link>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
         </SidebarMenu>
       </SidebarHeader>
       <SidebarContent>
