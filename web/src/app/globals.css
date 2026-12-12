@@ -282,3 +282,24 @@ html {
     -webkit-print-color-adjust: exact;
   }
 }
+
+/* ---------------------------------------------------------------------------
+ * Radix 浮层（Select / DropdownMenu 等）嵌套在 Dialog / Sheet / AlertDialog 里
+ * 时，「点击面板内空白处或另一个输入框」会把整个弹层关掉。
+ *
+ * 根因：Radix 的浮层打开时会 `disableOutsidePointerEvents`，把 <body> 设为
+ * `pointer-events: none`；同时 dialog/sheet 的 DismissableLayer 会把自己算成
+ * 「非最高层」，于是给内容元素写入 inline 的 `pointer-events: none`。
+ * 结果面板变成「透明」，点击直接落到下面的 overlay，而 overlay 属于弹层的
+ * dismissable surface（按下即关闭）→ dialog/sheet 被连带关闭。
+ *
+ * 处置：弹层打开期间强制面板内容保持可交互（!important 覆盖 Radix 的 inline
+ * 样式）。此时点击面板内部只会触发 Radix 浮层自己的 outside 判定关闭下拉，
+ * 弹层本身不再收到 overlay 的按下事件；点 overlay（面板外）仍按预期关闭弹层。
+ * ------------------------------------------------------------------------- */
+[data-slot="dialog-content"][data-state="open"],
+[data-slot="alert-dialog-content"][data-state="open"],
+[data-slot="sheet-content"][data-state="open"],
+[data-slot="drawer-content"][data-state="open"] {
+  pointer-events: auto !important;
+}
