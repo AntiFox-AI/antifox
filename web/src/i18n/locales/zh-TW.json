@@ -703,6 +703,29 @@
       "hasReasoning": "含推理"
     }
   },
+  "sessions": {
+    "role": {
+      "mainagent": "主 Agent",
+      "planner": "規劃 Planner",
+      "worker": "Workers"
+    },
+    "mainTitle": "主 Agent · 編排會話",
+    "plannerTitle": "規劃 Planner · 態勢研判",
+    "workerTitle": "Worker 執行會話",
+    "live": "即時",
+    "sendFailed": "（傳送失敗，請稍後重試）",
+    "listTitle": "會話列表",
+    "taskTokenTip": "整個任務所有 agent 的 token 合計",
+    "taskTotal": "任務總計 · input {{input}} · cache {{cache}} · output {{output}}",
+    "noWorkers": "暫無執行中的 Worker 會話。",
+    "runDurationTip": "執行時長（首步 → 末步）",
+    "interactive": "可互動",
+    "loadingActivity": "載入活動流…",
+    "emptyChat": "還沒有對話。在下方給主 Agent 傳送訊息，引導探索方向或介入流程。",
+    "emptyActivity": "暫無活動記錄。",
+    "inputPlaceholder": "給主 Agent 傳送訊息，引導探索方向…",
+    "stopTip": "停止目前執行"
+  },
   "dashboard": {
     "title": "總覽",
     "subtitle": "系統全域狀態 · 即時刷新",
@@ -1620,7 +1643,8 @@
     "goalEditHint": "修改目標會引導後續規劃（不會自動重新拆解，請搭配「繼續執行」使其生效）。",
     "saved": "任務已更新",
     "saveFailed": "更新失敗：{{msg}}",
-    "opFailed": "操作失敗：{{msg}}"
+    "opFailed": "操作失敗：{{msg}}",
+    "unnamed": "未命名任務"
   },
   "findings": {
     "stat": {

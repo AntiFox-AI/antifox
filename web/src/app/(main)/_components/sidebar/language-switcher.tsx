@@ -10,16 +10,19 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { LANGS, LANG_STORAGE_KEY } from "@/i18n/config";
+import { LANGS, LANG_STORAGE_KEY, ensureLang, type LangCode } from "@/i18n/config";
 import { cn } from "@/lib/utils";
 
 export function LanguageSwitcher() {
   const { i18n, t } = useTranslation();
 
-  const pick = (code: string) => {
-    void i18n.changeLanguage(code);
-    if (typeof window !== "undefined") localStorage.setItem(LANG_STORAGE_KEY, code);
-    if (typeof document !== "undefined") document.documentElement.lang = code;
+  // 非默认语言资源懒加载：先 ensureLang 拉取对应 chunk，再切换 + 持久化。
+  const pick = (code: LangCode) => {
+    void ensureLang(code).then(() => {
+      i18n.changeLanguage(code);
+      if (typeof window !== "undefined") localStorage.setItem(LANG_STORAGE_KEY, code);
+      if (typeof document !== "undefined") document.documentElement.lang = code;
+    });
   };
 
   return (

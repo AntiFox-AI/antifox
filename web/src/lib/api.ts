@@ -7,6 +7,7 @@ import i18n from "@/i18n/config";
 import { TOKEN_KEY } from "@/lib/auth";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
+import { mockReport } from "@/lib/mock/data";
 import type {
   Task, Stats, Asset, AssetNode, Edge, Company, TaskNode, Finding, Activity,
   Audit, TrafficResp, TrafficDetail, TrafficExchange, Settings, LLMProfile, LLMPoolStatus, Agent, AgentDetail, PromptVar,
@@ -69,29 +70,6 @@ async function http<T>(path: string, init?: RequestInit): Promise<T> {
 // production reverse proxy that flushes SSE correctly).
 // Token is appended as ?token= because SSE bypasses the Next.js proxy and the
 // browser does not send cookies cross-port.
-// mockReport returns a canned Markdown report for the demo.
-function mockReport(_task?: string): string {
-  return `# AntiFox 渗透测试报告 — Acme Corp
-
-## 概览
-- 范围：acme.com（含 www / admin / api / shop / vpn 子域）
-- 已确认发现：6 项（高危 3 · 中危 3 · 低危 2）
-- 引擎模式：exploring
-
-## 关键发现
-1. **[高] 后台默认口令** admin.acme.com admin/admin123 → 可完全接管后台。
-2. **[高] SQL 注入** www.acme.com/search?q= → 可读取 acme_prod 库。
-3. **[高] IDOR** api.acme.com/v1/orders?id= → 可越权读取他人订单（含手机号/地址）。
-4. **[中] 反射型 XSS**、**暴露 .git 源码**、**登录无速率限制**。
-
-## 建议
-- 后台强制改密 + 启用 MFA、封禁默认口令。
-- search 接口参数化查询、输出编码。
-- API 增加对象级授权校验（IDOR）、更换强 JWT 密钥。
-
-> （demo）本报告由 mock 数据生成，仅用于界面演示。`;
-}
-
 export function sseUrl(path: string): string {
   const base =
     process.env.NEXT_PUBLIC_SSE_BASE ??
@@ -144,7 +122,7 @@ export const api = {
     const token = getToken();
     const r = await fetch(`/api/tasks/project-docs`, { method: "POST", body: fd, headers: token ? { Authorization: `Bearer ${token}` } : {} });
     const body = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(body?.error || `上传失败(${r.status})`);
+    if (!r.ok) throw new Error(body?.error || i18n.t("common.uploadFailed", { status: r.status }));
     return body as { draft_id: string; doc: { id: number; name: string; bytes: number; to_rag: boolean } };
   },
   listDraftProjectDocs: (draftId: string) =>
@@ -346,7 +324,7 @@ export const api = {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
     const body = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(body?.error || `上传失败(${r.status})`);
+    if (!r.ok) throw new Error(body?.error || i18n.t("common.uploadFailed", { status: r.status }));
     return body as KnowledgeDoc;
   },
   uploadReportLogo: async (file: File) => {
@@ -359,7 +337,7 @@ export const api = {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
     const body = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(body?.error || `上传失败(${r.status})`);
+    if (!r.ok) throw new Error(body?.error || i18n.t("common.uploadFailed", { status: r.status }));
     return body as { logo_path: string; url: string };
   },
   // ---- finding enrichment (漏洞管理深化) — keyed by exploration node_id ----
@@ -390,7 +368,7 @@ export const api = {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
     const body = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(body?.error || `上传失败(${r.status})`);
+    if (!r.ok) throw new Error(body?.error || i18n.t("common.uploadFailed", { status: r.status }));
     return body as FindingEvidenceItem;
   },
   findingEvidenceUpdate: (nodeId: string, eid: number, patch: { caption: string; step_index: number; sort_order: number }) =>

@@ -516,3 +516,27 @@ export const conversationMessages: Record<number, Activity[]> = {
     { seq: 7, worker: "mainagent", ts: T("2026-07-24T16:01:00Z"), kind: "text", summary: "越权面有两条：① /v1/orders?id= 是自增数字 id → 典型 IDOR，改 id 试读他人订单；② JWT 用 HS256，试 john/hashcat 爆密钥→可伪造任意 sub 越权。我把这两条各派生成一个意图。建议先做 IDOR（成本低、影响直接）。" },
   ],
 };
+
+// mockReport returns a canned Markdown report for the Vercel demo (NEXT_PUBLIC_MOCK=1).
+// Demo-only content, hence it lives here in lib/mock/ rather than in the real client.
+export function mockReport(_task?: string): string {
+  return `# AntiFox 渗透测试报告 — Acme Corp
+
+## 概览
+- 范围：acme.com（含 www / admin / api / shop / vpn 子域）
+- 已确认发现：6 项（高危 3 · 中危 3 · 低危 2）
+- 引擎模式：exploring
+
+## 关键发现
+1. **[高] 后台默认口令** admin.acme.com admin/admin123 → 可完全接管后台。
+2. **[高] SQL 注入** www.acme.com/search?q= → 可读取 acme_prod 库。
+3. **[高] IDOR** api.acme.com/v1/orders?id= → 可越权读取他人订单（含手机号/地址）。
+4. **[中] 反射型 XSS**、**暴露 .git 源码**、**登录无速率限制**。
+
+## 建议
+- 后台强制改密 + 启用 MFA、封禁默认口令。
+- search 接口参数化查询、输出编码。
+- API 增加对象级授权校验（IDOR）、更换强 JWT 密钥。
+
+> （demo）本报告由 mock 数据生成，仅用于界面演示。`;
+}

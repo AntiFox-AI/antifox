@@ -703,6 +703,29 @@
       "hasReasoning": "has reasoning"
     }
   },
+  "sessions": {
+    "role": {
+      "mainagent": "Main Agent",
+      "planner": "Planner",
+      "worker": "Workers"
+    },
+    "mainTitle": "Main Agent · Orchestration",
+    "plannerTitle": "Planner · Situation Analysis",
+    "workerTitle": "Worker Session",
+    "live": "Live",
+    "sendFailed": "(Send failed, please retry)",
+    "listTitle": "Sessions",
+    "taskTokenTip": "Total tokens across all agents in this task",
+    "taskTotal": "Task total · input {{input}} · cache {{cache}} · output {{output}}",
+    "noWorkers": "No active worker sessions yet.",
+    "runDurationTip": "Run duration (first → last step)",
+    "interactive": "Interactive",
+    "loadingActivity": "Loading activity stream…",
+    "emptyChat": "No conversation yet. Message the main agent below to steer the exploration or step in.",
+    "emptyActivity": "No activity yet.",
+    "inputPlaceholder": "Message the main agent to steer the exploration…",
+    "stopTip": "Stop current run"
+  },
   "dashboard": {
     "title": "Overview",
     "subtitle": "Global system status · Live refresh",
@@ -1620,7 +1643,8 @@
     "goalEditHint": "Changing the goal steers subsequent planning (no automatic re-decompose — pair with \"Continue running\" to act on it).",
     "saved": "Task updated",
     "saveFailed": "Update failed: {{msg}}",
-    "opFailed": "Operation failed: {{msg}}"
+    "opFailed": "Operation failed: {{msg}}",
+    "unnamed": "Unnamed task"
   },
   "findings": {
     "stat": {

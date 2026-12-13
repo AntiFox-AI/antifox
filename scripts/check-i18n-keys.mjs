@@ -49,22 +49,33 @@ if (missing.size === 0) {
   for (const [k, fs] of missing) console.log(`  ${k}  ← ${[...fs].join(", ")}`);
 }
 
-// 残留中文（排除注释行与 locales 目录）
+// 残留中文（注释感知 + 白名单）。目标：只报"真·未抽取的 UI 中文"，
+// 不报注释、不报后端字串匹配、不报刻意保留的母语标签。
 const CJK = /[一-鿿]/;
+// 整文件豁免：纯配置/数据文件——其中文要么经 key 渲染（nav 回退），
+// 要么是刻意的母语标签（LANGS）/构建期静态页面元数据。
+const IGNORE_FILES = [
+  "navigation/sidebar/sidebar-items.ts", // nav title 为 t(`nav.${id}`,{defaultValue}) 的回退默认值
+  "config/app-config.ts", // 静态 <title>/meta（构建期注入，非运行时可切语言）
+  "i18n/config.ts", // LANGS 母语标签，永不翻译
+];
+// 行内豁免：行尾注释含 `i18n-allow` 的行跳过（用于匹配后端中文字串等非 UI 文本）。
 const residual = [];
 for (const f of files) {
+  const rel = f.replace(SRC, "");
   if (f.includes("/i18n/locales/") || f.includes("/lib/mock/")) continue;
-  const lines = readFileSync(f, "utf8").split("\n");
+  if (IGNORE_FILES.some((s) => rel.endsWith(s))) continue;
+  // 先去块注释 /* ... */，再逐行去行尾 // 注释，最后测中文。
+  const noBlock = readFileSync(f, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
   let n = 0;
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith("//") || trimmed.startsWith("*")) continue; // 注释
-    if (CJK.test(line)) n++;
+  for (const line of noBlock.split("\n")) {
+    if (line.includes("i18n-allow")) continue;
+    if (CJK.test(line.split("//")[0])) n++;
   }
-  if (n > 0) residual.push([f.replace(SRC, ""), n]);
+  if (n > 0) residual.push([rel, n]);
 }
 residual.sort((a, b) => b[1] - a[1]);
-console.log(`\n残留含中文（非注释、非 mock/locale）文件 ${residual.length} 个：`);
+console.log(`\n残留含中文（非注释、非 mock/locale、非白名单）文件 ${residual.length} 个：`);
 for (const [f, n] of residual) console.log(`  ${String(n).padStart(4)}  ${f}`);
 
-process.exit(missing.size === 0 ? 0 : 1);
+process.exit(missing.size === 0 && residual.length === 0 ? 0 : 1);

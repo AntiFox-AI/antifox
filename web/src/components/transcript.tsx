@@ -151,7 +151,7 @@ function InterceptCard({
   }, [step.summary]);
 
   const toolName = React.useMemo(() => {
-    const m = /工具\s+(\S+)\s+请求/.exec(step.summary);
+    const m = /工具\s+(\S+)\s+请求/.exec(step.summary); // i18n-allow: 匹配后端生成的中文摘要，非 UI 文案
     return m ? m[1] : step.summary;
   }, [step.summary]);
 

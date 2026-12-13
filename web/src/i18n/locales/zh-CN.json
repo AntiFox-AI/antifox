@@ -703,6 +703,29 @@
       "hasReasoning": "含推理"
     }
   },
+  "sessions": {
+    "role": {
+      "mainagent": "主 Agent",
+      "planner": "规划 Planner",
+      "worker": "Workers"
+    },
+    "mainTitle": "主 Agent · 编排会话",
+    "plannerTitle": "规划 Planner · 态势研判",
+    "workerTitle": "Worker 执行会话",
+    "live": "实时",
+    "sendFailed": "（发送失败，请稍后重试）",
+    "listTitle": "会话列表",
+    "taskTokenTip": "整个任务所有 agent 的 token 合计",
+    "taskTotal": "任务总计 · input {{input}} · cache {{cache}} · output {{output}}",
+    "noWorkers": "暂无运行中的 Worker 会话。",
+    "runDurationTip": "运行时长（首步 → 末步）",
+    "interactive": "可交互",
+    "loadingActivity": "加载活动流…",
+    "emptyChat": "还没有对话。在下方给主 Agent 发消息，引导探索方向或介入流程。",
+    "emptyActivity": "暂无活动记录。",
+    "inputPlaceholder": "给主 Agent 发消息，引导探索方向…",
+    "stopTip": "停止当前执行"
+  },
   "dashboard": {
     "title": "总览",
     "subtitle": "系统全局状态 · 实时刷新",
@@ -1620,7 +1643,8 @@
     "goalEditHint": "修改目标会引导后续规划（不会自动重新拆解，请配合「继续运行」使其生效）。",
     "saved": "任务已更新",
     "saveFailed": "更新失败：{{msg}}",
-    "opFailed": "操作失败：{{msg}}"
+    "opFailed": "操作失败：{{msg}}",
+    "unnamed": "未命名任务"
   },
   "findings": {
     "stat": {
