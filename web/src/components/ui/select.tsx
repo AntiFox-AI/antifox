@@ -62,8 +62,17 @@ function SelectContent({
   children,
   position = "item-aligned",
   align = "center",
+  onPointerDownOutside,
+  onCloseAutoFocus,
   ...props
 }: React.ComponentProps<typeof SelectPrimitive.Content>) {
+  // Radix 在「外部按下导致下拉关闭」时会把焦点拉回 trigger（SelectContent 内部
+  // onUnmountAutoFocus 里硬编码 trigger.focus()）。在 Dialog / Sheet 里表现为：
+  // 点旁边的输入框 → 下拉关掉但焦点又弹回 Select，要再点一次才能输入。
+  // 这里只在「由外部按下触发关闭」时阻止焦点回收，让用户点到的元素自己拿焦点；
+  // 选择选项 / 按 Esc 关闭时仍保持原有的焦点回到 trigger 行为。
+  const closedByOutsidePointer = React.useRef(false)
+
   return (
     <SelectPrimitive.Portal>
       <SelectPrimitive.Content
@@ -72,6 +81,17 @@ function SelectContent({
         className={cn("relative z-50 max-h-(--radix-select-content-available-height) min-w-36 origin-(--radix-select-content-transform-origin) overflow-x-hidden overflow-y-auto rounded-lg bg-popover text-popover-foreground shadow-md ring-1 ring-foreground/10 duration-100 data-[align-trigger=true]:animate-none data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95", position ==="popper"&&"data-[side=bottom]:translate-y-1 data-[side=left]:-translate-x-1 data-[side=right]:translate-x-1 data-[side=top]:-translate-y-1", className )}
         position={position}
         align={align}
+        onPointerDownOutside={(event) => {
+          closedByOutsidePointer.current = true
+          onPointerDownOutside?.(event)
+        }}
+        onCloseAutoFocus={(event) => {
+          if (closedByOutsidePointer.current) {
+            closedByOutsidePointer.current = false
+            event.preventDefault()
+          }
+          onCloseAutoFocus?.(event)
+        }}
         {...props}
       >
         <SelectScrollUpButton />
