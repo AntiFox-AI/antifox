@@ -37,6 +37,7 @@ import {
 } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
 import { agentDisplayName } from "@/lib/agent-display";
+import { systemToolDisplayDescription } from "@/lib/system-tool-display";
 import type { Agent, Tool } from "@/lib/types";
 
 // Traffic tools are host tools gated by the global 流量捕获 switch: bindable, but
@@ -345,7 +346,7 @@ function ToolGridCard({ tool, onClick }: { tool: Tool; onClick: () => void }) {
         )}
       </div>
       <p className="text-muted-foreground line-clamp-1 h-4 text-xs">
-        {tool.description || t("tools.card.noDesc")}
+        {systemToolDisplayDescription(tool, t) || t("tools.card.noDesc")}
       </p>
       <div className="mt-auto flex flex-wrap gap-1 pt-1">
         {tool.agents.length === 0 && (

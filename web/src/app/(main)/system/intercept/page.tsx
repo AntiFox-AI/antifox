@@ -52,6 +52,7 @@ import {
 import { Card, CardContent } from "@/components/ui/card";
 import { api } from "@/lib/api";
 import type { InterceptRule, InterceptAction, Tool } from "@/lib/types";
+import { systemToolDisplayDescription } from "@/lib/system-tool-display";
 
 // ---- tool scope ----
 
@@ -601,7 +602,7 @@ export default function InterceptPage() {
                             )}
                           </div>
                           {t.description && (
-                            <p className="text-[11px] text-muted-foreground line-clamp-1">{t.description}</p>
+                            <p className="text-[11px] text-muted-foreground line-clamp-1">{systemToolDisplayDescription(t, tr)}</p>
                           )}
                         </label>
                       </div>

@@ -17,6 +17,7 @@ function load(name) {
 const { agentDisplayName, agentDisplayDescription } = load('agent-display.ts');
 const { mcpDisplayDescription } = load('mcp-display.ts');
 const { interceptRuleDisplayName } = load('intercept-display.ts');
+const { systemToolDisplayDescription } = load('system-tool-display.ts');
 const { auditMessageDisplay, reportTemplateDisplay, resultSummaryDisplay, promptVersionNote, userDisplayName } = load('system-display.ts');
 const korean = JSON.parse(readFileSync(new URL('../web/src/i18n/locales/ko-KR.json', import.meta.url), 'utf8'));
 const english = JSON.parse(readFileSync(new URL('../web/src/i18n/locales/en-US.json', import.meta.url), 'utf8'));
@@ -27,6 +28,22 @@ function translator(locale) {
   };
 }
 const ko = translator(korean), en = translator(english);
+
+test('system tool cards and scope share display guides without changing source values', () => {
+  const tool = { key: 'traffic_get', system: true, description: '按 id 取一条已抓流量的请求/响应原文（过大会截断）。配合 traffic_search 用，避免重复 curl。' };
+  const original = structuredClone(tool);
+  assert.equal(systemToolDisplayDescription(tool, ko), korean.systemToolGuides.traffic);
+  assert.equal(systemToolDisplayDescription(tool, en), english.systemToolGuides.traffic);
+  assert.deepEqual(tool, original);
+  assert.equal(systemToolDisplayDescription({ ...tool, description: 'My description' }, ko), 'My description');
+  assert.equal(systemToolDisplayDescription({ ...tool, key: 'unknown' }, ko), tool.description);
+  assert.equal(systemToolDisplayDescription({ ...tool, system: false }, ko), tool.description);
+  const taskTool = { key: 'list_tasks', system: true, description: '列出所有任务(id/描述/目标/状态/运行时长/父任务/LLM 配置)，编排 agent 用它掌握全局、看哪些任务卡太久、各自用哪个 LLM。运行时长：运行中=创建→现在，终态=创建→最后活动(秒)。llm_profile：任务 planner/worker 用的配置名，(激活配置)=跟随全局激活。' };
+  assert.equal(systemToolDisplayDescription(taskTool, ko), korean.systemToolGuides.inspect);
+  assert.equal(systemToolDisplayDescription(taskTool, en), english.systemToolGuides.inspect);
+  const profilesTool = { key: 'list_llm_profiles', system: true, description: '列出可用的 LLM 配置(profile)：id、名称、模型、格式、是否为当前激活配置。用 id 给 spawn_task 的 llm_profile_id 参数指定子任务专属 LLM（如侦察用便宜模型、利用用强模型）。不含 API Key。' };
+  assert.equal(systemToolDisplayDescription(profilesTool, ko), korean.systemToolGuides.llmProfiles);
+});
 
 test('built-in agent names and descriptions follow locale while edits survive', () => {
   const agent = { key: 'goals', builtin: true, name: '目标拆解', description: '把渗透任务目标拆解成若干独立、可验证的子目标。' };
