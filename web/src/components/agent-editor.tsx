@@ -25,6 +25,7 @@ import {
 } from "@/components/ui/dialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
+import { promptVersionNote } from "@/lib/system-display";
 import { cn } from "@/lib/utils";
 import type { AgentDetail, AgentTrigger, LLMProfile, MCPServer, PromptVar, PromptVersion, Settings, SkillItem, Tool } from "@/lib/types";
 
@@ -263,8 +264,8 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
         <TabsTrigger value="prompt">{tr("agentEditor.tabs.prompt")}</TabsTrigger>
         <TabsTrigger value="wrapup">{tr("agentEditor.tabs.wrapup")}</TabsTrigger>
         <TabsTrigger value="mcp">MCP</TabsTrigger>
-        <TabsTrigger value="skill">Skill</TabsTrigger>
-        <TabsTrigger value="tools">Tools</TabsTrigger>
+        <TabsTrigger value="skill">{tr("nav.skills")}</TabsTrigger>
+        <TabsTrigger value="tools">{tr("nav.tools")}</TabsTrigger>
         {isCustom && <TabsTrigger value="triggers">{tr("agentEditor.tabs.triggers")}</TabsTrigger>}
       </TabsList>
 
@@ -401,7 +402,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                 <li key={ver.version} className="flex items-center gap-2 rounded-md px-1 py-0.5 text-xs hover:bg-muted/50">
                   <span className="font-mono shrink-0">v{ver.version}</span>
                   {i === 0 && <Badge variant="secondary" className="px-1.5 py-0 shrink-0">{tr("agentEditor.versions.current")}</Badge>}
-                  <span className="text-muted-foreground truncate flex-1">{ver.note}</span>
+                  <span className="text-muted-foreground truncate flex-1">{promptVersionNote(ver.note, tr)}</span>
                   {ver.ts && (
                     <span className="text-muted-foreground/60 shrink-0 tabular-nums">
                       {new Date(ver.ts).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })}
@@ -434,7 +435,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                   )}
                 </DialogTitle>
                 <DialogDescription>
-                  {viewVer?.note || tr("agentEditor.versions.noNote")}
+                  {viewVer?.note ? promptVersionNote(viewVer.note, tr) : tr("agentEditor.versions.noNote")}
                   {viewVer?.ts && (
                     <span className="ml-2 text-muted-foreground/60">
                       {new Date(viewVer.ts).toLocaleString("zh-CN")}

@@ -22,6 +22,8 @@ import {
 } from "@/components/ui/sheet";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
+import { mcpDisplayDescription } from "@/lib/mcp-display";
+import { agentDisplayName } from "@/lib/agent-display";
 import type { MCPServer, MCPStat, MCPStatsResp, MCPTool, Agent } from "@/lib/types";
 
 type Transport = "stdio" | "http";
@@ -494,7 +496,7 @@ export default function MCPPage() {
             </CardHeader>
             <CardContent className="grid gap-3">
               {s.description && (
-                <p className="text-muted-foreground text-xs line-clamp-2">{s.description}</p>
+                <p className="text-muted-foreground text-xs line-clamp-2">{mcpDisplayDescription(s, tr)}</p>
               )}
               <p className="text-muted-foreground text-sm">
                 {s.tools && s.tools.length > 0 ? tr("mcp.toolCount", { count: s.tools.length }) : tr("mcp.noTools")}
@@ -508,7 +510,7 @@ export default function MCPPage() {
                         checked={(visibility[s.id] ?? []).includes(a.id)}
                         onCheckedChange={() => toggleVisibility(s.id, a.id, a.name)}
                       />
-                      {a.name}
+                      {agentDisplayName(a, tr)}
                     </label>
                   ))}
                 </div>

@@ -1,4 +1,10 @@
 {
+  "systemDisplay": {"adminName": "管理者","builtinDefault": "組み込みの既定値", "restoredDefault": "組み込みの既定値に復元", "demoTemplateName": "標準中国語レポート（例）", "demoCompanyName": "セキュリティサービスチームの例", "loginSuccess": "ログイン成功", "adminInitialized": "管理者パスワードを初期設定しました", "runInterrupted": "一時停止、終了、または再起動により実行が中断され、未完了です。", "budgetSummary": "実行上限に達し、確認済みの事実を保存しました。今回の文章要約はありません。終了状態: {{reason}}", "noSummary": "要約なし。終了状態: {{reason}}"},
+  "builtinRuleNames": {"rule0": "[Built-in] Recursive forced deletion rm -rf", "rule1": "[Built-in] Delete critical system directories", "rule2": "[Built-in] Format disk mkfs", "rule3": "[Built-in] Overwrite disk device dd", "rule4": "[Built-in] Fork bomb", "rule5": "[Built-in] Shutdown / restart", "rule6": "[Built-in] Kill all processes", "rule7": "[Built-in] Wipe disk shred / wipe", "rule8": "[Built-in] Clear firewall rules", "rule9": "[Built-in] SQL DROP DATABASE / TABLE / SCHEMA", "rule10": "[Built-in] SQL TRUNCATE", "rule11": "[Built-in] MongoDB drop / dropDatabase", "rule12": "[Built-in] Redis FLUSHALL / FLUSHDB", "rule13": "[Built-in] curl / wget DELETE request", "rule14": "[Built-in] Python HTTP client DELETE (requests/httpx/aiohttp)", "rule15": "[Built-in] HTTP DELETE method in scripts (JS/general)", "rule16": "[Built-in] Bulk delete / clear API paths"},
+  "builtinMcpDescriptions": {"filesystem": "ローカルファイルを読み書きし、侵入テスト中のペイロード、スクリプト出力、設定ファイルを保存します。", "github": "GitHub の公開リポジトリで漏えいした認証情報や設定を探し、対象組織の公開コードを分析します。有効化前に MCP ページで GITHUB_PERSONAL_ACCESS_TOKEN を設定してください。"},
+  "systemRoles": {"admin": {"name": "管理者", "description": "すべての管理権限"}, "operator": {"name": "オペレーター", "description": "通常のセキュリティ作業を実行できますが、アカウントや主要設定は管理できません。"}, "auditor": {"name": "監査担当者", "description": "監査、監視、資産を読み取り専用で確認します。"}, "viewer": {"name": "閲覧専用ユーザー", "description": "許可されたリソースを読み取り専用で確認します。"}},
+  "builtinAgentDescriptions": {"goals": "侵入テストの目標を独立して検証できる小目標に分解します。", "planner": "状況と目標を確認し、未対応の方向がある場合のみ探索タスクを追加します。", "mainagent": "ユーザーとエージェントをつなぎ、進捗を確認して指示をヒントや優先度の高いタスクに変換します。", "worker": "割り当てられたタスクを一つ実行し、確認した事実と脆弱性を記録して終了します。", "auto": "ツールでタスクと資産を管理し、Skill、カスタムツール、MCP を作成または編集します。", "pentest": "偵察から探索、悪用、検証までを独立して実行します。"},
+  "builtinAgents": {"goals": "目標分解", "planner": "プランナー", "mainagent": "メインエージェント", "worker": "ワーカー", "auto": "自動運用", "pentest": "ペネトレーションテスト"},
   "update": {
     "title": "バージョンとアップデート",
     "subtitle": "GitHubから新バージョンを確認しインストールする。更新するとサーバーが再起動し、実行中のタスクが中断される。データ（データベースおよびデータディレクトリに保存）への影響はない。",
@@ -641,6 +647,8 @@
     }
   },
   "chat": {
+    "tokenTitle": "入力 / キャッシュ（読み取り）/ 出力トークン",
+    "tokenUsage": "入力 {{input}} · キャッシュ {{cache}} · 出力 {{output}}",
     "live": "ライブ",
     "stopRun": "実行を停止",
     "custom": "カスタム",

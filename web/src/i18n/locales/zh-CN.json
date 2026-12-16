@@ -1,4 +1,10 @@
 {
+  "systemDisplay": {"adminName": "管理员","builtinDefault": "内置默认", "restoredDefault": "恢复为内置默认", "demoTemplateName": "标准中文交付（示例）", "demoCompanyName": "示例安全服务团队", "loginSuccess": "登录成功", "adminInitialized": "首启初始化管理员密码", "runInterrupted": "运行被中断：任务暂停 / 终止 / 重启所致；未完成", "budgetSummary": "达运行预算上限，已收尾写回事实；本次无文字总结，终态: {{reason}}", "noSummary": "无总结，终态: {{reason}}"},
+  "builtinRuleNames": {"rule0": "[内置] 递归强制删除 rm -rf", "rule1": "[内置] 删除系统关键目录", "rule2": "[内置] 磁盘格式化 mkfs", "rule3": "[内置] 覆写磁盘设备 dd", "rule4": "[内置] Fork 炸弹", "rule5": "[内置] 关机 / 重启", "rule6": "[内置] 杀死全部进程", "rule7": "[内置] 磁盘擦除 shred / wipe", "rule8": "[内置] 清空防火墙规则", "rule9": "[内置] SQL DROP DATABASE / TABLE / SCHEMA", "rule10": "[内置] SQL TRUNCATE", "rule11": "[内置] MongoDB drop / dropDatabase", "rule12": "[内置] Redis FLUSHALL / FLUSHDB", "rule13": "[内置] curl / wget 发送 DELETE 请求", "rule14": "[内置] Python HTTP 客户端 DELETE（requests/httpx/aiohttp）", "rule15": "[内置] 脚本中声明 HTTP DELETE 方法（JS/通用）", "rule16": "[内置] 批量清空 / 清除接口路径"},
+  "builtinMcpDescriptions": {"filesystem": "读写本地文件系统——在渗透测试中存取载荷、脚本输出、发现的配置文件等", "github": "GitHub 仓库侦察——搜索公开代码库中可能泄露的凭据、密钥、敏感配置，或分析目标组织开源项目代码（需在 MCP 页填入 GITHUB_PERSONAL_ACCESS_TOKEN 后启用）"},
+  "systemRoles": {"admin": {"name": "管理员", "description": "全局管理权限"}, "operator": {"name": "操作员", "description": "可执行日常安全工作流，不能管理账号与核心配置"}, "auditor": {"name": "审计员", "description": "只读查看审计、监控与资产"}, "viewer": {"name": "只读用户", "description": "只读查看被授权资源"}},
+  "builtinAgentDescriptions": {"goals": "把渗透任务目标拆解成若干独立、可验证的子目标。", "planner": "读取态势、判定目标，只在确有未覆盖的新方向时补充探索意图（每任务一个规划循环）。", "mainagent": "人机接口：观察进展，把人的意图落成 hint 或高优先级意图。", "worker": "领取一条意图执行，把发现的事实/漏洞写回知识图谱后停止。", "auto": "平台操作助手：用工具管理任务(建/看/暂停/给提示)与资产，并可创建/修改 skill、自定义工具、MCP。", "pentest": "独立渗透 agent：一人从侦察→找攻击面→深入利用→验证→收尾走完整条链，自己规划、自己执行、自己对抗式验证。"},
+  "builtinAgents": {"goals": "目标拆解器", "planner": "规划器", "mainagent": "主 Agent", "worker": "工作 Agent", "auto": "自动运行", "pentest": "渗透测试"},
   "update": {
     "title": "版本与更新",
     "subtitle": "从 GitHub 检查并安装新版本。更新会重启程序，正在运行的任务会被中断；数据不受影响（存于数据库与数据目录）。",
@@ -641,6 +647,8 @@
     }
   },
   "chat": {
+    "tokenTitle": "输入 / 缓存（读取）/ 输出 token",
+    "tokenUsage": "输入 {{input}} · 缓存 {{cache}} · 输出 {{output}}",
     "live": "实时",
     "stopRun": "停止本次运行",
     "custom": "自定义",

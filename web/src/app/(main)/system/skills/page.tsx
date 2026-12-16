@@ -33,6 +33,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import { api } from "@/lib/api";
+import { agentDisplayName } from "@/lib/agent-display";
 import type { Agent, SkillItem, SkillStat, SkillStatsResp, MCPServer } from "@/lib/types";
 
 // ── Tree node ──────────────────────────────────────────────────────────────
@@ -659,7 +660,7 @@ export default function SkillsPage() {
                         checked={(visibility[selectedSkill.name] ?? []).includes(a.id)}
                         onCheckedChange={() => toggleVisibility(selectedSkill.name, a.id, a.name)}
                       />
-                      {a.name}
+                      {agentDisplayName(a, t)}
                     </label>
                   ))}
                   {agents.length === 0 && (
@@ -846,7 +847,7 @@ export default function SkillsPage() {
                           setNewVisibility((cur) => on ? [...cur, a.id] : cur.filter((id) => id !== a.id))
                         }
                       />
-                      {a.name}
+                      {agentDisplayName(a, t)}
                     </label>
                   ))}
                 </div>

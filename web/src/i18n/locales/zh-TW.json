@@ -1,4 +1,10 @@
 {
+  "systemDisplay": {"adminName": "管理員","builtinDefault": "內建預設", "restoredDefault": "恢復為內建預設", "demoTemplateName": "標準中文報告（範例）", "demoCompanyName": "範例安全服務團隊", "loginSuccess": "登入成功", "adminInitialized": "管理員密碼初始化", "runInterrupted": "執行因暫停、終止或重啟而中斷；尚未完成。", "budgetSummary": "已達執行上限並記錄已確認事實。本次無文字摘要。結束狀態：{{reason}}", "noSummary": "無摘要。結束狀態：{{reason}}"},
+  "builtinRuleNames": {"rule0": "[内置] 递归强制删除 rm -rf", "rule1": "[内置] 删除系统关键目录", "rule2": "[内置] 磁盘格式化 mkfs", "rule3": "[内置] 覆写磁盘设备 dd", "rule4": "[内置] Fork 炸弹", "rule5": "[内置] 关机 / 重启", "rule6": "[内置] 杀死全部进程", "rule7": "[内置] 磁盘擦除 shred / wipe", "rule8": "[内置] 清空防火墙规则", "rule9": "[内置] SQL DROP DATABASE / TABLE / SCHEMA", "rule10": "[内置] SQL TRUNCATE", "rule11": "[内置] MongoDB drop / dropDatabase", "rule12": "[内置] Redis FLUSHALL / FLUSHDB", "rule13": "[内置] curl / wget 发送 DELETE 请求", "rule14": "[内置] Python HTTP 客户端 DELETE（requests/httpx/aiohttp）", "rule15": "[内置] 脚本中声明 HTTP DELETE 方法（JS/通用）", "rule16": "[内置] 批量清空 / 清除接口路径"},
+  "builtinMcpDescriptions": {"filesystem": "讀寫本機檔案，儲存滲透測試中的載荷、腳本輸出與找到的設定檔。", "github": "搜尋 GitHub 公開儲存庫中洩露的憑證、金鑰與敏感設定，或分析目標組織的開源程式碼。啟用前請在 MCP 頁面設定 GITHUB_PERSONAL_ACCESS_TOKEN。"},
+  "systemRoles": {"admin": {"name": "管理員", "description": "全域管理權限"}, "operator": {"name": "操作員", "description": "可執行日常安全工作流程，但無法管理帳號與核心設定。"}, "auditor": {"name": "稽核員", "description": "唯讀檢視稽核、監控與資產。"}, "viewer": {"name": "唯讀使用者", "description": "唯讀檢視已授權的資源。"}},
+  "builtinAgentDescriptions": {"goals": "將滲透測試目標拆解為獨立且可驗證的子目標。", "planner": "檢視現況與目標，僅在有尚未涵蓋的方向時新增探索意圖。", "mainagent": "在人與 Agent 之間傳遞資訊，觀察進度並將使用者意圖轉為提示或高優先意圖。", "worker": "執行一項意圖，將發現的事實與漏洞寫入知識圖譜後停止。", "auto": "使用工具管理任務與資產，並可建立或修改 Skill、自訂工具和 MCP。", "pentest": "獨立完成偵察、探索、利用與驗證等完整滲透測試流程。"},
+  "builtinAgents": {"goals": "目標拆解器", "planner": "規劃器", "mainagent": "主 Agent", "worker": "工作 Agent", "auto": "自動執行", "pentest": "滲透測試"},
   "update": {
     "title": "版本與更新",
     "subtitle": "從 GitHub 檢查並安裝新版本。更新會重啟程式，執行中的任務會被中斷；資料不受影響（存於資料庫與資料目錄）。",
@@ -641,6 +647,8 @@
     }
   },
   "chat": {
+    "tokenTitle": "輸入 / 快取（讀取）/ 輸出 token",
+    "tokenUsage": "輸入 {{input}} · 快取 {{cache}} · 輸出 {{output}}",
     "live": "即時",
     "stopRun": "停止本次執行",
     "custom": "自訂",

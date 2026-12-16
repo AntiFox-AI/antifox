@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { useTranslation } from "react-i18next";
+import { interceptRuleDisplayName } from "@/lib/intercept-display";
 import { toast } from "sonner";
 import {
   ListFilterIcon,
@@ -348,7 +349,7 @@ export default function InterceptPage() {
                     <TableCell>
                       <span className="font-mono text-xs tabular-nums">{rule.priority}</span>
                     </TableCell>
-                    <TableCell className="font-medium text-sm">{rule.name}</TableCell>
+                    <TableCell className="font-medium text-sm">{interceptRuleDisplayName(rule.name, tr)}</TableCell>
                     <TableCell>
                       <span className="text-xs text-muted-foreground">
                         {rule.match_target === "tool_name" ? tr("intercept.targetName") : tr("intercept.targetInput")}

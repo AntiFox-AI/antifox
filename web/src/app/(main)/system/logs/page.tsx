@@ -10,6 +10,7 @@ import { Badge } from "@/components/ui/badge";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, sseUrl } from "@/lib/api";
+import { auditMessageDisplay } from "@/lib/system-display";
 import { MOCK } from "@/lib/mock/enabled";
 import type { AuditLog, LogLine } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -385,7 +386,7 @@ function AuditLogPanel() {
                       </Badge>
                     </td>
                     <td className="px-3 py-1.5 whitespace-nowrap font-mono text-[11px] text-muted-foreground">{l.ip || "—"}</td>
-                    <td className="px-3 py-1.5 break-words">{l.message}</td>
+                    <td className="px-3 py-1.5 break-words">{auditMessageDisplay(l, t)}</td>
                   </tr>
                 );
               })

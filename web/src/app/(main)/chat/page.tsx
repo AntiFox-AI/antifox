@@ -36,6 +36,7 @@ import {
 } from "@/components/ui/popover";
 import { api } from "@/lib/api";
 import type { Activity, Agent, Conversation, LLMProfile } from "@/lib/types";
+import { agentDisplayDescription, agentDisplayName } from "@/lib/agent-display";
 import { cn } from "@/lib/utils";
 
 // fmtTokens renders a compact token count (1234 → 1.2k, 2_000_000 → 2M).
@@ -253,7 +254,7 @@ function DraftChat({
           <SelectItem key={a.key} value={a.key}>
             <span className="flex items-center gap-2">
               <Bot className="size-3.5" />
-              {a.name}
+              {agentDisplayName(a, t)}
               {!a.builtin && (
                 <Badge variant="outline" className="px-1 py-0 text-[9px]">{t("chat.custom")}</Badge>
               )}
@@ -271,9 +272,9 @@ function DraftChat({
         <div className="bg-primary/10 flex size-12 items-center justify-center rounded-full">
           <Bot className="text-primary size-6" />
         </div>
-        <div className="text-sm font-medium">{t("chat.startWith", { name: agent?.name ?? "Agent" })}</div>
+        <div className="text-sm font-medium">{t("chat.startWith", { name: agent ? agentDisplayName(agent, t) : t("nav.agents") })}</div>
         {agent?.description && (
-          <p className="text-muted-foreground max-w-md text-xs">{agent.description}</p>
+          <p className="text-muted-foreground max-w-md text-xs">{agentDisplayDescription(agent, t)}</p>
         )}
       </div>
 
@@ -486,7 +487,7 @@ function ChatView({
       {/* header: which agent + live + token meta */}
       <div className="flex items-center gap-2 border-b px-4 py-2.5">
         <Bot className="text-muted-foreground size-4 shrink-0" />
-        <span className="shrink-0 text-sm font-medium">{agent?.name ?? conv.agent_key}</span>
+        <span className="shrink-0 text-sm font-medium">{agent ? agentDisplayName(agent, t) : conv.agent_key}</span>
         <span className="text-muted-foreground shrink-0 font-mono text-xs">{conv.agent_key}</span>
         {agent && !agent.builtin && (
           <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
@@ -494,7 +495,7 @@ function ChatView({
           </Badge>
         )}
         {agent?.description && (
-          <span className="text-muted-foreground min-w-0 truncate text-xs">{agent.description}</span>
+          <span className="text-muted-foreground min-w-0 truncate text-xs">{agentDisplayDescription(agent, t)}</span>
         )}
         {running && <LiveBadge />}
         <div className="text-muted-foreground ml-auto flex shrink-0 items-center gap-3 text-xs">
@@ -504,8 +505,8 @@ function ChatView({
             </span>
           )}
           {tokenTotal.any && (
-            <span title="input / cache(read) / output tokens" className="tabular-nums">
-              input {fmtTokens(tokenTotal.i)} · cache {fmtTokens(tokenTotal.cr)} · output {fmtTokens(tokenTotal.o)}
+            <span title={t("chat.tokenTitle")} className="tabular-nums">
+              {t("chat.tokenUsage", { input: fmtTokens(tokenTotal.i), cache: fmtTokens(tokenTotal.cr), output: fmtTokens(tokenTotal.o) })}
             </span>
           )}
         </div>
@@ -519,7 +520,7 @@ function ChatView({
         <div className="min-w-0 max-w-full px-4 py-3" ref={contentRef}>
           {messages.length === 0 && !running ? (
             <div className="text-muted-foreground py-10 text-center text-sm">
-              {t("chat.startWith", { name: agent?.name ?? conv.agent_key })}
+              {t("chat.startWith", { name: agent ? agentDisplayName(agent, t) : conv.agent_key })}
             </div>
           ) : (
             <Transcript activity={messages} live={running} chat fetchDetail={fetchDetail} />
@@ -604,7 +605,7 @@ function ConversationItem({
           <div className="truncate text-sm">{conv.title || t("chat.untitled")}</div>
           <div className="text-muted-foreground flex min-w-0 items-center gap-1 text-[11px]">
             <Bot className="size-3 shrink-0" />
-            <span className="min-w-0 truncate">{agent?.name ?? conv.agent_key}</span>
+            <span className="min-w-0 truncate">{agent ? agentDisplayName(agent, t) : conv.agent_key}</span>
             <span className="shrink-0">·</span>
             <span className="shrink-0">{new Date(conv.created_at).toLocaleDateString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}</span>
             <span className="shrink-0 opacity-60">#{conv.id}</span>
