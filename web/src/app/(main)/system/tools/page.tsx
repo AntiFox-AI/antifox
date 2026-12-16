@@ -37,7 +37,8 @@ import {
 } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
 import { agentDisplayName } from "@/lib/agent-display";
-import { systemToolDisplayDescription } from "@/lib/system-tool-display";
+import { ContentModeSwitcher, type ContentMode } from "@/components/content-mode-switcher";
+import { systemToolDisplayDescription, systemToolDisplayGuide } from "@/lib/system-tool-display";
 import type { Agent, Tool } from "@/lib/types";
 
 // Traffic tools are host tools gated by the global 流量捕获 switch: bindable, but
@@ -161,6 +162,8 @@ function ToolEditor({
   // traffic tools can't be bound/enabled until the global 流量捕获 switch is on.
   const trafficGated = TRAFFIC_TOOL_KEYS.has(tool.key) && !captureOn;
   const [description, setDescription] = React.useState(tool.description);
+  const [contentMode, setContentMode] = React.useState<ContentMode>("guide");
+  const displayGuide = systemToolDisplayGuide({ ...tool, description }, t);
   const [bound, setBound] = React.useState<string[]>(tool.agents);
   const [enabled, setEnabled] = React.useState(tool.enabled);
   const [rows, setRows] = React.useState<ParamRow[]>(() => toRows(tool.schema));
@@ -202,7 +205,15 @@ function ToolEditor({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4">
+      {displayGuide && <div className="px-4 pt-2"><ContentModeSwitcher mode={contentMode} onChange={setContentMode} /></div>}
+      {displayGuide && contentMode === "guide" && (
+        <div className="m-4 space-y-3 rounded-md border bg-muted/30 p-4 text-sm">
+          <p>{displayGuide}</p>
+          <p>{t("contentGuide.toolConfig")}</p>
+          <p className="text-muted-foreground text-xs">{t("contentGuide.toolNotice")}</p>
+        </div>
+      )}
+      <div className={displayGuide && contentMode === "guide" ? "hidden" : "flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4"}>
         {trafficGated && (
           <div className="border-amber-500/40 bg-amber-500/10 text-muted-foreground rounded-md border px-3 py-2 text-xs">
             {t("tools.editor.trafficGatedPre")}
@@ -302,8 +313,8 @@ function ToolEditor({
         </div>
       </div>
 
-      <Separator className="mt-4" />
-      <div className="flex flex-wrap gap-2 p-4">
+      <Separator className={displayGuide && contentMode === "guide" ? "hidden" : "mt-4"} />
+      <div className={displayGuide && contentMode === "guide" ? "hidden" : "flex flex-wrap gap-2 p-4"}>
         <Button size="sm" onClick={save} disabled={saving}>
           <SaveIcon /> {t("common.save")}
         </Button>

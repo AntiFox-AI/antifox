@@ -30,3 +30,9 @@ export function agentDisplayDescription(agent: Agent, t: TFunction): string {
   if (!agent.builtin || description !== DEFAULT_DESCRIPTIONS[agent.key]) return description;
   return t(`builtinAgentDescriptions.${agent.key}`, { defaultValue: description });
 }
+
+/** Generic role overview only when the whole built-in identity is unchanged. */
+export function agentRoleGuide(agent: Agent, t: TFunction): string | null {
+  if (!agent.builtin || !BUILTIN_KEYS.has(agent.key) || agent.name !== DEFAULT_NAMES[agent.key] || agent.description !== DEFAULT_DESCRIPTIONS[agent.key]) return null;
+  return t(`builtinAgentDescriptions.${agent.key}`, { defaultValue: agent.description });
+}

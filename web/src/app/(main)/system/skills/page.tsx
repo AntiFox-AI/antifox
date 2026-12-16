@@ -34,6 +34,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import { api } from "@/lib/api";
 import { agentDisplayName } from "@/lib/agent-display";
+import { ContentModeSwitcher, type ContentMode } from "@/components/content-mode-switcher";
+import { skillPurposeGuide } from "@/lib/skill-display";
 import type { Agent, SkillItem, SkillStat, SkillStatsResp, MCPServer } from "@/lib/types";
 
 // ── Tree node ──────────────────────────────────────────────────────────────
@@ -115,6 +117,7 @@ export default function SkillsPage() {
   const [fileContent, setFileContent] = React.useState("");
   const [fileLoading, setFileLoading] = React.useState(false);
   const [dirty, setDirty] = React.useState(false);
+  const [contentMode, setContentMode] = React.useState<ContentMode>("guide");
   const [saving, setSaving] = React.useState(false);
 
   // inline create — using a ref to avoid stale closure in onBlur
@@ -484,6 +487,8 @@ export default function SkillsPage() {
   const selectedSkill = selected
     ? skills.find((s) => s.name === selected.skill) ?? null
     : null;
+  const selectedGuide = selectedSkill ? skillPurposeGuide(selectedSkill, t) : null;
+  const fileGuide = selected?.path === "SKILL.md" ? selectedGuide : null;
 
   return (
     <div data-content-padding="false" className="flex flex-1 flex-col overflow-hidden">
@@ -614,7 +619,13 @@ export default function SkillsPage() {
             <div className="max-w-xl space-y-5">
               <div>
                 <h2 className="font-mono text-base font-semibold">{selectedSkill.name}</h2>
-                {selectedSkill.description && (
+                {selectedGuide && <div className="mt-2"><ContentModeSwitcher mode={contentMode} onChange={setContentMode} /></div>}
+                {selectedGuide && contentMode === "guide" ? (
+                  <div className="mt-3 space-y-2 rounded-md border bg-muted/30 p-3 text-sm">
+                    <p>{selectedGuide}</p>
+                    <p className="text-muted-foreground text-xs">{t("contentGuide.skillNotice")}</p>
+                  </div>
+                ) : selectedSkill.description && (
                   <p className="mt-1 text-sm text-muted-foreground">{selectedSkill.description}</p>
                 )}
                 <div className="mt-2 flex flex-wrap gap-2">
@@ -677,18 +688,28 @@ export default function SkillsPage() {
                 <span className="font-medium text-foreground">{selected.skill}</span>
                 <span>/</span>
                 <span className="font-mono">{selected.path}</span>
-                <Button size="sm" className="ml-auto" onClick={saveFile} disabled={!dirty || saving}>
+                {!(fileGuide && contentMode === "guide") && <Button size="sm" className="ml-auto" onClick={saveFile} disabled={!dirty || saving}>
                   {saving ? t("common.saving") : t("common.save")}
-                </Button>
+                </Button>}
               </div>
+              {fileGuide && <ContentModeSwitcher mode={contentMode} onChange={setContentMode} />}
               {fileLoading ? (
                 <p className="text-xs text-muted-foreground">{t("common.loading")}</p>
               ) : (
-                <Textarea
+                <>
+                  {fileGuide && contentMode === "guide" && (
+                    <div className="space-y-2 rounded-md border bg-muted/30 p-4 text-sm">
+                      <p>{fileGuide}</p>
+                      <p className="text-muted-foreground text-xs">{t("contentGuide.skillNotice")}</p>
+                    </div>
+                  )}
+                  <Textarea
                   className="flex-1 resize-none font-mono text-xs"
+                  hidden={!!fileGuide && contentMode === "guide"}
                   value={fileContent}
                   onChange={(e) => { setFileContent(e.target.value); setDirty(true); }}
-                />
+                  />
+                </>
               )}
             </div>
           )}

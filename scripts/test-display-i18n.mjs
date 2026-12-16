@@ -14,10 +14,11 @@ function load(name) {
   new Function('exports', outputText)(exports);
   return exports;
 }
-const { agentDisplayName, agentDisplayDescription } = load('agent-display.ts');
+const { agentDisplayName, agentDisplayDescription, agentRoleGuide } = load('agent-display.ts');
 const { mcpDisplayDescription } = load('mcp-display.ts');
 const { interceptRuleDisplayName } = load('intercept-display.ts');
-const { systemToolDisplayDescription } = load('system-tool-display.ts');
+const { systemToolDisplayDescription, systemToolDisplayGuide } = load('system-tool-display.ts');
+const { skillPurposeGuide } = load('skill-display.ts');
 const { auditMessageDisplay, reportTemplateDisplay, resultSummaryDisplay, promptVersionNote, userDisplayName } = load('system-display.ts');
 const korean = JSON.parse(readFileSync(new URL('../web/src/i18n/locales/ko-KR.json', import.meta.url), 'utf8'));
 const english = JSON.parse(readFileSync(new URL('../web/src/i18n/locales/en-US.json', import.meta.url), 'utf8'));
@@ -33,9 +34,11 @@ test('system tool cards and scope share display guides without changing source v
   const tool = { key: 'traffic_get', system: true, description: '按 id 取一条已抓流量的请求/响应原文（过大会截断）。配合 traffic_search 用，避免重复 curl。' };
   const original = structuredClone(tool);
   assert.equal(systemToolDisplayDescription(tool, ko), korean.systemToolGuides.traffic);
+  assert.equal(systemToolDisplayGuide(tool, ko), korean.systemToolGuides.traffic);
   assert.equal(systemToolDisplayDescription(tool, en), english.systemToolGuides.traffic);
   assert.deepEqual(tool, original);
   assert.equal(systemToolDisplayDescription({ ...tool, description: 'My description' }, ko), 'My description');
+  assert.equal(systemToolDisplayGuide({ ...tool, description: 'My description' }, ko), null);
   assert.equal(systemToolDisplayDescription({ ...tool, key: 'unknown' }, ko), tool.description);
   assert.equal(systemToolDisplayDescription({ ...tool, system: false }, ko), tool.description);
   const taskTool = { key: 'list_tasks', system: true, description: '列出所有任务(id/描述/目标/状态/运行时长/父任务/LLM 配置)，编排 agent 用它掌握全局、看哪些任务卡太久、各自用哪个 LLM。运行时长：运行中=创建→现在，终态=创建→最后活动(秒)。llm_profile：任务 planner/worker 用的配置名，(激活配置)=跟随全局激活。' };
@@ -43,6 +46,39 @@ test('system tool cards and scope share display guides without changing source v
   assert.equal(systemToolDisplayDescription(taskTool, en), english.systemToolGuides.inspect);
   const profilesTool = { key: 'list_llm_profiles', system: true, description: '列出可用的 LLM 配置(profile)：id、名称、模型、格式、是否为当前激活配置。用 id 给 spawn_task 的 llm_profile_id 参数指定子任务专属 LLM（如侦察用便宜模型、利用用强模型）。不含 API Key。' };
   assert.equal(systemToolDisplayDescription(profilesTool, ko), korean.systemToolGuides.llmProfiles);
+});
+
+test('read-only Agent and Skill guides require known bundled metadata', () => {
+  const agent = { key: 'goals', builtin: true, name: '目标拆解', description: '把渗透任务目标拆解成若干独立、可验证的子目标。' };
+  assert.equal(agentRoleGuide(agent, ko), korean.builtinAgentDescriptions.goals);
+  assert.equal(agentRoleGuide({ ...agent, description: 'User role' }, ko), null);
+  const skill = { name: 'api-recon', description: '收集网站API接口时调用该skill。', files: ['SKILL.md'] };
+  assert.equal(skillPurposeGuide(skill, ko), korean.skillGuides['api-recon']);
+  assert.equal(skillPurposeGuide(skill, en), english.skillGuides['api-recon']);
+  assert.equal(skillPurposeGuide({ ...skill, description: 'User changed Skill' }, ko), null);
+  assert.equal(skillPurposeGuide({ ...skill, name: 'unknown' }, ko), null);
+});
+
+test('synthetic status events keep codes and evidence while UI labels follow locale', () => {
+  const events = [
+    { kind: 'task', status: 'failed', detail: 'raw backend error' },
+    { kind: 'task', status: 'timeout', detail: 'raw timeout evidence' },
+    { kind: 'intent', status: 'blocked', detail: 'raw block evidence' },
+    { kind: 'approval', status: 'pending', detail: 'raw approval input' },
+    { kind: 'approval', status: 'denied', detail: 'raw denial reason' },
+    { kind: 'approval', status: 'timeout', detail: 'raw timeout reason' },
+  ];
+  const original = structuredClone(events);
+  for (const event of events) {
+    const key = event.kind === 'approval'
+      ? `taskDetail.intercept.status.${event.status}`
+      : `status.${event.kind}.${event.status}`;
+    assert.notEqual(ko(key), key);
+    assert.notEqual(en(key), key);
+  }
+  assert.deepEqual(events, original);
+  assert.equal(ko('transcript.tool.failed'), korean.transcript.tool.failed);
+  assert.equal(en('transcript.tool.failed'), english.transcript.tool.failed);
 });
 
 test('built-in agent names and descriptions follow locale while edits survive', () => {

@@ -25,6 +25,8 @@ import {
 } from "@/components/ui/dialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
+import { ContentModeSwitcher, type ContentMode } from "@/components/content-mode-switcher";
+import { agentRoleGuide, agentDisplayName } from "@/lib/agent-display";
 import { promptVersionNote } from "@/lib/system-display";
 import { cn } from "@/lib/utils";
 import type { AgentDetail, AgentTrigger, LLMProfile, MCPServer, PromptVar, PromptVersion, Settings, SkillItem, Tool } from "@/lib/types";
@@ -49,6 +51,8 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   const [diffVer, setDiffVer] = React.useState<PromptVersion | null>(null);
 
   const [prompt, setPrompt] = React.useState("");
+  const [promptMode, setPromptMode] = React.useState<ContentMode>("guide");
+  const [wrapupMode, setWrapupMode] = React.useState<ContentMode>("guide");
   const [mcpVisible, setMcpVisible] = React.useState<number[]>([]);
   const [skillVisible, setSkillVisible] = React.useState<string[]>([]);
   const [preview, setPreview] = React.useState("");
@@ -257,6 +261,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   const showInteractiveShell = agentKey !== "goals";
   // triggers (P3) only attach to custom agents.
   const isCustom = !!detail && !detail.agent?.builtin;
+  const roleGuide = detail?.agent ? agentRoleGuide(detail.agent, tr) : null;
 
   return (
     <Tabs defaultValue="prompt" className="flex min-h-0 flex-1 flex-col">
@@ -271,7 +276,16 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
 
       {/* 配置 + 提示词 */}
       <TabsContent value="prompt" className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">
-        <div className="grid gap-4">
+        {roleGuide && <ContentModeSwitcher mode={promptMode} onChange={setPromptMode} />}
+        {roleGuide && promptMode === "guide" && (
+          <div className="mt-3 space-y-3 rounded-md border bg-muted/30 p-4 text-sm">
+            <h3 className="font-medium">{agentDisplayName(detail!.agent, tr)}</h3>
+            <p>{roleGuide}</p>
+            <p>{tr("contentGuide.agentConfig")}</p>
+            <p className="text-muted-foreground text-xs">{tr("contentGuide.agentNotice")}</p>
+          </div>
+        )}
+        <div className={roleGuide && promptMode === "guide" ? "hidden" : "grid gap-4"}>
           {(showConfig || showWebSearch || showInteractiveShell) && (
             <div className="grid gap-3 rounded-md border p-3">
               <div className="flex flex-wrap items-end gap-3">
@@ -483,7 +497,16 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
 
       {/* 收尾提示词 */}
       <TabsContent value="wrapup" className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">
-        <div className="grid gap-3">
+        {roleGuide && <ContentModeSwitcher mode={wrapupMode} onChange={setWrapupMode} />}
+        {roleGuide && wrapupMode === "guide" && (
+          <div className="mt-3 space-y-3 rounded-md border bg-muted/30 p-4 text-sm">
+            <h3 className="font-medium">{agentDisplayName(detail!.agent, tr)}</h3>
+            <p>{roleGuide}</p>
+            <p>{tr("contentGuide.wrapupPurpose")}</p>
+            <p className="text-muted-foreground text-xs">{tr("contentGuide.agentNotice")}</p>
+          </div>
+        )}
+        <div className={roleGuide && wrapupMode === "guide" ? "hidden" : "grid gap-3"}>
           <p className="text-muted-foreground text-xs leading-relaxed">
             {tr("agentEditor.wrapup.introPre")}
             <b>{tr("agentEditor.wrapup.introTimeout")}</b>
