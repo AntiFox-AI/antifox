@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { useTranslation } from "react-i18next";
+import { interceptRuleDisplayName } from "@/lib/intercept-display";
 import { toast } from "sonner";
 import {
   ListFilterIcon,
@@ -51,6 +52,7 @@ import {
 import { Card, CardContent } from "@/components/ui/card";
 import { api } from "@/lib/api";
 import type { InterceptRule, InterceptAction, Tool } from "@/lib/types";
+import { systemToolDisplayDescription } from "@/lib/system-tool-display";
 
 // ---- tool scope ----
 
@@ -348,7 +350,7 @@ export default function InterceptPage() {
                     <TableCell>
                       <span className="font-mono text-xs tabular-nums">{rule.priority}</span>
                     </TableCell>
-                    <TableCell className="font-medium text-sm">{rule.name}</TableCell>
+                    <TableCell className="font-medium text-sm">{interceptRuleDisplayName(rule.name, tr)}</TableCell>
                     <TableCell>
                       <span className="text-xs text-muted-foreground">
                         {rule.match_target === "tool_name" ? tr("intercept.targetName") : tr("intercept.targetInput")}
@@ -600,7 +602,7 @@ export default function InterceptPage() {
                             )}
                           </div>
                           {t.description && (
-                            <p className="text-[11px] text-muted-foreground line-clamp-1">{t.description}</p>
+                            <p className="text-[11px] text-muted-foreground line-clamp-1">{systemToolDisplayDescription(t, tr)}</p>
                           )}
                         </label>
                       </div>

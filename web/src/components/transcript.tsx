@@ -18,6 +18,7 @@ import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { api } from "@/lib/api";
+import { resultSummaryDisplay } from "@/lib/system-display";
 import { Markdown } from "@/components/markdown";
 import { Button } from "@/components/ui/button";
 import type { Activity } from "@/lib/types";
@@ -458,6 +459,7 @@ function UserRow({ step, intent, getDetail }: { step: Activity; intent?: boolean
 // collapsed. The summary is a truncated first line, so the full text is pulled
 // from the detail and shown inline.
 function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: (seq: number) => Promise<string> }) {
+  const { t } = useTranslation();
   const [full, setFull] = React.useState<string | null>(null);
   React.useEffect(() => {
     let live = true;
@@ -483,7 +485,7 @@ function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: (seq: num
         {step.is_error ? (
           <span className="whitespace-pre-wrap">{full ?? step.summary}</span>
         ) : (
-          <Markdown text={full ?? step.summary} />
+          <Markdown text={resultSummaryDisplay(full ?? step.summary, t)} />
         )}
       </div>
     </div>
