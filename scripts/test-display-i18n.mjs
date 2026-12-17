@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -19,6 +19,8 @@ const { mcpDisplayDescription } = load('mcp-display.ts');
 const { interceptRuleDisplayName } = load('intercept-display.ts');
 const { systemToolDisplayDescription, systemToolDisplayGuide } = load('system-tool-display.ts');
 const { skillPurposeGuide } = load('skill-display.ts');
+const { skillDocumentGuide } = load('skill-document-display.ts');
+const { agentPromptGuide, agentWrapupGuide } = load('agent-content-display.ts');
 const { auditMessageDisplay, reportTemplateDisplay, resultSummaryDisplay, promptVersionNote, userDisplayName } = load('system-display.ts');
 const korean = JSON.parse(readFileSync(new URL('../web/src/i18n/locales/ko-KR.json', import.meta.url), 'utf8'));
 const english = JSON.parse(readFileSync(new URL('../web/src/i18n/locales/en-US.json', import.meta.url), 'utf8'));
@@ -33,8 +35,8 @@ const ko = translator(korean), en = translator(english);
 test('system tool cards and scope share display guides without changing source values', () => {
   const tool = { key: 'traffic_get', system: true, description: '按 id 取一条已抓流量的请求/响应原文（过大会截断）。配合 traffic_search 用，避免重复 curl。' };
   const original = structuredClone(tool);
-  assert.equal(systemToolDisplayDescription(tool, ko), korean.systemToolGuides.traffic);
-  assert.equal(systemToolDisplayGuide(tool, ko), korean.systemToolGuides.traffic);
+  assert.equal(systemToolDisplayDescription(tool, ko), korean.systemToolDetails.traffic_get.split('.')[0]);
+  assert.equal(systemToolDisplayGuide(tool, ko), korean.systemToolDetails.traffic_get);
   assert.equal(systemToolDisplayDescription(tool, en), english.systemToolGuides.traffic);
   assert.deepEqual(tool, original);
   assert.equal(systemToolDisplayDescription({ ...tool, description: 'My description' }, ko), 'My description');
@@ -42,10 +44,50 @@ test('system tool cards and scope share display guides without changing source v
   assert.equal(systemToolDisplayDescription({ ...tool, key: 'unknown' }, ko), tool.description);
   assert.equal(systemToolDisplayDescription({ ...tool, system: false }, ko), tool.description);
   const taskTool = { key: 'list_tasks', system: true, description: '列出所有任务(id/描述/目标/状态/运行时长/父任务/LLM 配置)，编排 agent 用它掌握全局、看哪些任务卡太久、各自用哪个 LLM。运行时长：运行中=创建→现在，终态=创建→最后活动(秒)。llm_profile：任务 planner/worker 用的配置名，(激活配置)=跟随全局激活。' };
-  assert.equal(systemToolDisplayDescription(taskTool, ko), korean.systemToolGuides.inspect);
+  assert.equal(systemToolDisplayDescription(taskTool, ko), korean.systemToolDetails.list_tasks.split('.')[0]);
   assert.equal(systemToolDisplayDescription(taskTool, en), english.systemToolGuides.inspect);
   const profilesTool = { key: 'list_llm_profiles', system: true, description: '列出可用的 LLM 配置(profile)：id、名称、模型、格式、是否为当前激活配置。用 id 给 spawn_task 的 llm_profile_id 参数指定子任务专属 LLM（如侦察用便宜模型、利用用强模型）。不含 API Key。' };
-  assert.equal(systemToolDisplayDescription(profilesTool, ko), korean.systemToolGuides.llmProfiles);
+  assert.equal(systemToolDisplayDescription(profilesTool, ko), korean.systemToolDetails.list_llm_profiles.split('.')[0]);
+});
+
+test('bundled Markdown guides follow exact document bytes and file path', async () => {
+  const skill = { name: 'api-recon', description: 'custom metadata', files: ['SKILL.md', 'reference.md'] };
+  const root = readFileSync(new URL('../skills/api-recon/SKILL.md', import.meta.url), 'utf8');
+  const reference = readFileSync(new URL('../skills/api-recon/reference.md', import.meta.url), 'utf8');
+  assert.equal(await skillDocumentGuide(skill, 'SKILL.md', root, ko), korean.skillDocumentGuides['api-recon']);
+  assert.equal(await skillDocumentGuide(skill, 'reference.md', reference, ko), korean.skillReferenceGuides['api-recon'].reference);
+  assert.equal(await skillDocumentGuide(skill, 'reference.md', reference + '\ncustom', ko), null);
+  assert.equal(await skillDocumentGuide(skill, 'other.md', reference, ko), null);
+  const business = { name: 'business-logic-testing', description: '', files: ['SKILL.md'] };
+  const content = readFileSync(new URL('../skills/business-logic-testing/SKILL.md', import.meta.url), 'utf8');
+  assert.equal(await skillDocumentGuide(business, 'SKILL.md', content, ko), korean.skillDocumentGuides['business-logic-testing']);
+  let checked = 0;
+  for (const skillName of readdirSync(new URL('../skills/', import.meta.url))) {
+    const walk = (dir, prefix = '') => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+      const path = `${prefix}${entry.name}`;
+      return entry.isDirectory() ? walk(new URL(`${entry.name}/`, dir), `${path}/`) : path.endsWith('.md') ? [path] : [];
+    });
+    for (const path of walk(new URL(`../skills/${skillName}/`, import.meta.url))) {
+      const body = readFileSync(new URL(`../skills/${skillName}/${path}`, import.meta.url), 'utf8');
+      assert.ok(await skillDocumentGuide({ name: skillName, files: [path] }, path, body, ko), `${skillName}/${path}`);
+      checked++;
+    }
+  }
+  assert.equal(checked, 36);
+});
+
+test('Agent prompt and wrap-up guides are separate and edited source disables defaults', async () => {
+  const workerSource = readFileSync(new URL('../agent/worker.go', import.meta.url), 'utf8');
+  const defaultWrapup = workerSource.match(/const settleWrapUpPrompt = "([^"\n]+)"/)?.[1];
+  assert.ok(defaultWrapup);
+  assert.equal(await agentWrapupGuide('worker', '', defaultWrapup, ko), korean.agentContentGuides.worker.wrapup);
+  assert.equal(await agentWrapupGuide('worker', 'custom', defaultWrapup, ko), null);
+  assert.equal(await agentWrapupGuide('worker', '', 'changed default', ko), null);
+  assert.equal(await agentPromptGuide('worker', 'custom prompt', ko), null);
+  const source = workerSource.match(/const workerDefaultTmpl = `([^`]+)`/)?.[1];
+  assert.ok(source);
+  assert.equal(await agentPromptGuide('worker', source, ko), korean.agentContentGuides.worker.prompt);
+  assert.notEqual(korean.agentContentGuides.worker.prompt, korean.agentContentGuides.worker.wrapup);
 });
 
 test('read-only Agent and Skill guides require known bundled metadata', () => {

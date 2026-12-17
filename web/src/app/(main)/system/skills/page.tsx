@@ -36,6 +36,7 @@ import { api } from "@/lib/api";
 import { agentDisplayName } from "@/lib/agent-display";
 import { ContentModeSwitcher, type ContentMode } from "@/components/content-mode-switcher";
 import { skillPurposeGuide } from "@/lib/skill-display";
+import { skillDocumentGuide } from "@/lib/skill-document-display";
 import type { Agent, SkillItem, SkillStat, SkillStatsResp, MCPServer } from "@/lib/types";
 
 // ── Tree node ──────────────────────────────────────────────────────────────
@@ -488,7 +489,17 @@ export default function SkillsPage() {
     ? skills.find((s) => s.name === selected.skill) ?? null
     : null;
   const selectedGuide = selectedSkill ? skillPurposeGuide(selectedSkill, t) : null;
-  const fileGuide = selected?.path === "SKILL.md" ? selectedGuide : null;
+  const [fileGuide, setFileGuide] = React.useState<string | null>(null);
+  React.useEffect(() => {
+    let active = true;
+    setFileGuide(null);
+    if (selectedSkill && selected?.path?.endsWith(".md") && !fileLoading && fileContent) {
+      skillDocumentGuide(selectedSkill, selected.path, fileContent, t)
+        .then((guide) => { if (active) setFileGuide(guide); })
+        .catch(() => { if (active) setFileGuide(null); });
+    }
+    return () => { active = false; };
+  }, [selectedSkill, selected?.path, fileContent, fileLoading, t]);
 
   return (
     <div data-content-padding="false" className="flex flex-1 flex-col overflow-hidden">
@@ -699,7 +710,7 @@ export default function SkillsPage() {
                 <>
                   {fileGuide && contentMode === "guide" && (
                     <div className="space-y-2 rounded-md border bg-muted/30 p-4 text-sm">
-                      <p>{fileGuide}</p>
+                      <p className="whitespace-pre-line">{fileGuide}</p>
                       <p className="text-muted-foreground text-xs">{t("contentGuide.skillNotice")}</p>
                     </div>
                   )}

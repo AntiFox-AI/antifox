@@ -209,6 +209,19 @@ function ToolEditor({
       {displayGuide && contentMode === "guide" && (
         <div className="m-4 space-y-3 rounded-md border bg-muted/30 p-4 text-sm">
           <p>{displayGuide}</p>
+          {rows.length > 0 && (
+            <div className="space-y-2">
+              <p className="font-medium">{t("contentGuide.parameterHeading")}</p>
+              <ul className="space-y-1">
+                {rows.map((row) => (
+                  <li key={(row.parentKey ?? "") + "." + row.name} className="font-mono text-xs">
+                    {row.parentKey ? `${row.parentKey}.` : ""}{row.name} ({row.type || "?"}{row.required ? `, ${t("tools.editor.required")}` : ""})
+                  </li>
+                ))}
+              </ul>
+              <p className="text-muted-foreground text-xs">{t("contentGuide.parameterNotice")}</p>
+            </div>
+          )}
           <p>{t("contentGuide.toolConfig")}</p>
           <p className="text-muted-foreground text-xs">{t("contentGuide.toolNotice")}</p>
         </div>

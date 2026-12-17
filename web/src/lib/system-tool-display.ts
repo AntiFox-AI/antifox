@@ -92,11 +92,14 @@ const GROUPS: Record<string, string> = {
 
 /** UI-only summary for unchanged built-in descriptions. Never use for model input or editing. */
 export function systemToolDisplayDescription(tool: Tool, t: TFunction): string {
-  return systemToolDisplayGuide(tool, t) ?? tool.description;
+  const guide = systemToolDisplayGuide(tool, t);
+  return guide ? guide.split(".")[0].trim() : tool.description;
 }
 
 export function systemToolDisplayGuide(tool: Tool, t: TFunction): string | null {
   const group = GROUPS[tool.key];
   if (!tool.system || !group || tool.description !== DEFAULT_DESCRIPTIONS[tool.key]) return null;
-  return t(`systemToolGuides.${group}`, { defaultValue: tool.description });
+  return t(`systemToolDetails.${tool.key}`, {
+    defaultValue: t(`systemToolGuides.${group}`, { defaultValue: tool.description }),
+  });
 }

@@ -27,6 +27,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { api } from "@/lib/api";
 import { ContentModeSwitcher, type ContentMode } from "@/components/content-mode-switcher";
 import { agentRoleGuide, agentDisplayName } from "@/lib/agent-display";
+import { agentPromptGuide, agentWrapupGuide } from "@/lib/agent-content-display";
 import { promptVersionNote } from "@/lib/system-display";
 import { cn } from "@/lib/utils";
 import type { AgentDetail, AgentTrigger, LLMProfile, MCPServer, PromptVar, PromptVersion, Settings, SkillItem, Tool } from "@/lib/types";
@@ -262,6 +263,24 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   // triggers (P3) only attach to custom agents.
   const isCustom = !!detail && !detail.agent?.builtin;
   const roleGuide = detail?.agent ? agentRoleGuide(detail.agent, tr) : null;
+  const [promptGuide, setPromptGuide] = React.useState<string | null>(null);
+  React.useEffect(() => {
+    let active = true;
+    setPromptGuide(null);
+    if (roleGuide) agentPromptGuide(agentKey, prompt, tr)
+      .then((guide) => { if (active) setPromptGuide(guide); })
+      .catch(() => { if (active) setPromptGuide(null); });
+    return () => { active = false; };
+  }, [agentKey, prompt, roleGuide, tr]);
+  const [wrapupGuide, setWrapupGuide] = React.useState<string | null>(null);
+  React.useEffect(() => {
+    let active = true;
+    setWrapupGuide(null);
+    if (roleGuide) agentWrapupGuide(agentKey, wrapup, wrapupDefault, tr)
+      .then((guide) => { if (active) setWrapupGuide(guide); })
+      .catch(() => { if (active) setWrapupGuide(null); });
+    return () => { active = false; };
+  }, [agentKey, wrapup, wrapupDefault, roleGuide, tr]);
 
   return (
     <Tabs defaultValue="prompt" className="flex min-h-0 flex-1 flex-col">
@@ -276,16 +295,16 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
 
       {/* 配置 + 提示词 */}
       <TabsContent value="prompt" className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">
-        {roleGuide && <ContentModeSwitcher mode={promptMode} onChange={setPromptMode} />}
-        {roleGuide && promptMode === "guide" && (
+        {promptGuide && <ContentModeSwitcher mode={promptMode} onChange={setPromptMode} />}
+        {promptGuide && promptMode === "guide" && (
           <div className="mt-3 space-y-3 rounded-md border bg-muted/30 p-4 text-sm">
             <h3 className="font-medium">{agentDisplayName(detail!.agent, tr)}</h3>
-            <p>{roleGuide}</p>
+            <p className="whitespace-pre-line">{promptGuide}</p>
             <p>{tr("contentGuide.agentConfig")}</p>
             <p className="text-muted-foreground text-xs">{tr("contentGuide.agentNotice")}</p>
           </div>
         )}
-        <div className={roleGuide && promptMode === "guide" ? "hidden" : "grid gap-4"}>
+        <div className={promptGuide && promptMode === "guide" ? "hidden" : "grid gap-4"}>
           {(showConfig || showWebSearch || showInteractiveShell) && (
             <div className="grid gap-3 rounded-md border p-3">
               <div className="flex flex-wrap items-end gap-3">
@@ -497,16 +516,16 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
 
       {/* 收尾提示词 */}
       <TabsContent value="wrapup" className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">
-        {roleGuide && <ContentModeSwitcher mode={wrapupMode} onChange={setWrapupMode} />}
-        {roleGuide && wrapupMode === "guide" && (
+        {wrapupGuide && <ContentModeSwitcher mode={wrapupMode} onChange={setWrapupMode} />}
+        {wrapupGuide && wrapupMode === "guide" && (
           <div className="mt-3 space-y-3 rounded-md border bg-muted/30 p-4 text-sm">
             <h3 className="font-medium">{agentDisplayName(detail!.agent, tr)}</h3>
-            <p>{roleGuide}</p>
+            <p className="whitespace-pre-line">{wrapupGuide}</p>
             <p>{tr("contentGuide.wrapupPurpose")}</p>
             <p className="text-muted-foreground text-xs">{tr("contentGuide.agentNotice")}</p>
           </div>
         )}
-        <div className={roleGuide && wrapupMode === "guide" ? "hidden" : "grid gap-3"}>
+        <div className={wrapupGuide && wrapupMode === "guide" ? "hidden" : "grid gap-3"}>
           <p className="text-muted-foreground text-xs leading-relaxed">
             {tr("agentEditor.wrapup.introPre")}
             <b>{tr("agentEditor.wrapup.introTimeout")}</b>
