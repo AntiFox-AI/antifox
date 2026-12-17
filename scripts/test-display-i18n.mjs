@@ -79,6 +79,24 @@ test('bundled Markdown guides follow exact document bytes and file path', async 
   assert.equal(checked, 36);
 });
 
+test('new multilingual Skills and edited bundled documents retain source content', async () => {
+  for (const description of ['Organize meeting notes', '회의 기록 정리', '整理会议记录']) {
+    const skill = { name: 'meeting-notes', description, files: ['SKILL.md'] };
+    const body = `# Meeting notes\n\n${description}\n`;
+    const original = structuredClone(skill);
+    assert.equal(skillPurposeGuide(skill, ko), null);
+    assert.equal(skillPurposeGuide(skill, en), null);
+    assert.equal(await skillDocumentGuide(skill, 'SKILL.md', body, ko), null);
+    assert.equal(await skillDocumentGuide(skill, 'SKILL.md', body, en), null);
+    assert.deepEqual(skill, original);
+    assert.equal(body, `# Meeting notes\n\n${description}\n`);
+  }
+  const original = readFileSync(new URL('../skills/api-recon/SKILL.md', import.meta.url), 'utf8');
+  const edited = `${original}\nCustom note`;
+  assert.equal(await skillDocumentGuide({ name: 'api-recon', files: ['SKILL.md'] }, 'SKILL.md', edited, ko), null);
+  assert.ok(edited.endsWith('Custom note'));
+});
+
 test('Agent prompt and wrap-up guides are separate and edited source disables defaults', async () => {
   const workerSource = readFileSync(new URL('../agent/worker.go', import.meta.url), 'utf8');
   const defaultWrapup = workerSource.match(/const settleWrapUpPrompt = "([^"\n]+)"/)?.[1];
