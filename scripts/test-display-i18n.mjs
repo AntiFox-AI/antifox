@@ -69,7 +69,10 @@ test('bundled Markdown guides follow exact document bytes and file path', async 
     });
     for (const path of walk(new URL(`../skills/${skillName}/`, import.meta.url))) {
       const body = readFileSync(new URL(`../skills/${skillName}/${path}`, import.meta.url), 'utf8');
-      assert.ok(await skillDocumentGuide({ name: skillName, files: [path] }, path, body, ko), `${skillName}/${path}`);
+      const guide = await skillDocumentGuide({ name: skillName, files: [path] }, path, body, ko);
+      assert.ok(guide?.startsWith('# '), `${skillName}/${path}: document title`);
+      assert.ok(guide.includes('부분 안내입니다'), `${skillName}/${path}: partial scope notice`);
+      assert.equal(await skillDocumentGuide({ name: skillName, files: [path] }, path, body + '\nchanged', ko), null);
       checked++;
     }
   }

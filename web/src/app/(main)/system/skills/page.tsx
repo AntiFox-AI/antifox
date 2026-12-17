@@ -37,6 +37,7 @@ import { agentDisplayName } from "@/lib/agent-display";
 import { ContentModeSwitcher, type ContentMode } from "@/components/content-mode-switcher";
 import { skillPurposeGuide } from "@/lib/skill-display";
 import { skillDocumentGuide } from "@/lib/skill-document-display";
+import { Markdown } from "@/components/markdown";
 import type { Agent, SkillItem, SkillStat, SkillStatsResp, MCPServer } from "@/lib/types";
 
 // ── Tree node ──────────────────────────────────────────────────────────────
@@ -709,8 +710,8 @@ export default function SkillsPage() {
               ) : (
                 <>
                   {fileGuide && contentMode === "guide" && (
-                    <div className="space-y-2 rounded-md border bg-muted/30 p-4 text-sm">
-                      <p className="whitespace-pre-line">{fileGuide}</p>
+                    <div className="min-h-0 flex-1 space-y-2 overflow-y-auto rounded-md border bg-muted/30 p-4 text-sm">
+                      <Markdown text={fileGuide} />
                       <p className="text-muted-foreground text-xs">{t("contentGuide.skillNotice")}</p>
                     </div>
                   )}
