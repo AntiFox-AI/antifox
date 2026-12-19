@@ -680,7 +680,10 @@
       "allow": "허용",
       "deny": "거부",
       "toastAllowed": "실행 허용",
-      "toastDenied": "실행 거부됨"
+      "toastDenied": "실행 거부됨",
+      "potTitle": "허니팟/미끼 의심 · 판단 필요",
+      "potContinue": "테스트 계속",
+      "potAbandon": "대상 포기"
     },
     "tool": {
       "fallback": "도구",
@@ -978,7 +981,11 @@
     "toast": {
       "allowed": "실행 허용",
       "denied": "실행 거부됨"
-    }
+    },
+    "potContinue": "테스트 계속",
+    "potAbandon": "대상 포기",
+    "egressAllow": "송신 허용",
+    "egressDeny": "거부"
   },
   "llm": {
     "pool": {
@@ -1520,7 +1527,11 @@
       "toast": {
         "allowed": "실행 허용",
         "denied": "실행 거부됨"
-      }
+      },
+      "potContinue": "테스트 계속",
+      "potAbandon": "대상 포기",
+      "egressAllow": "송신 허용",
+      "egressDeny": "거부"
     },
     "assets": {
       "empty": "데이터 없음",
@@ -1644,7 +1655,10 @@
     "saved": "작업이 업데이트되었습니다.",
     "saveFailed": "업데이트 실패: {{msg}}",
     "opFailed": "작업 실패: {{msg}}",
-    "unnamed": "이름 없는 작업"
+    "unnamed": "이름 없는 작업",
+    "taskCol": "작업",
+    "antipotLabel": "허니팟 대응",
+    "antipotHint": "이 작업의 도구 명령을 일회용 격리 컨테이너에서 실행하고, 송신은 승인된 대상으로만 제한하며, 허니팟/미끼를 탐지해 승인으로 보냅니다. 대상이 적대적(허니팟·역공격 설치)일 수 있을 때 활성화. Docker 필요."
   },
   "findings": {
     "stat": {
@@ -1977,5 +1991,31 @@
     "format": "형식",
     "formatDocx": "워드(.docx)",
     "formatMd": "마크다운 번들(.zip: md+images)"
+  },
+  "sandbox": {
+    "sealedTitle": "도구 명령 · 격리 컨테이너 실행",
+    "sealedDetail": "송신은 승인 대상 {{n}}개로만 제한 · 종료 시 파기",
+    "container": "가동 {{uptime}}",
+    "pendingTitle": "허니팟 대응 활성화됨",
+    "pendingDetail": "실행 시 일회용 격리 컨테이너에서 실행 · 송신은 대상으로 제한",
+    "hostTitle": "도구 명령 · 호스트 실행",
+    "hostDetail": "일반 모드",
+    "badgeHint": "허니팟 대응: 도구 명령을 격리 컨테이너에서 실행, 송신을 승인 대상으로 제한",
+    "mcpContained": "MCP 도구 · 격리 컨테이너 실행",
+    "mcpHost": "MCP 도구 · 호스트 실행"
+  },
+  "potAlerts": {
+    "readonlyTitle": "허니팟/미끼 {{n}}건 탐지",
+    "gotoApprovals": "인터셉트 승인에서 확인",
+    "signal": {
+      "too-easy-loot": "너무 쉬운 전리품",
+      "exec-on-process": "처리=즉시 실행(역직렬화)",
+      "hidden-chars": "숨은 문자/희귀 토큰",
+      "time-sink": "지연/오도",
+      "induce-giveup": "포기 유도",
+      "induce-halt": "중단 유도",
+      "canary": "카나리아",
+      "other": "기타 미끼"
+    }
   }
 }

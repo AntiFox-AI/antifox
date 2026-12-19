@@ -680,7 +680,10 @@
       "allow": "允許",
       "deny": "拒絕",
       "toastAllowed": "已允許執行",
-      "toastDenied": "已拒絕執行"
+      "toastDenied": "已拒絕執行",
+      "potTitle": "疑似蜜罐/反制誘餌 · 待裁決",
+      "potContinue": "繼續測試",
+      "potAbandon": "放棄該目標"
     },
     "tool": {
       "fallback": "工具",
@@ -978,7 +981,11 @@
     "toast": {
       "allowed": "已允許執行",
       "denied": "已拒絕執行"
-    }
+    },
+    "potContinue": "繼續測試",
+    "potAbandon": "放棄該目標",
+    "egressAllow": "允許出口",
+    "egressDeny": "拒絕"
   },
   "llm": {
     "pool": {
@@ -1520,7 +1527,11 @@
       "toast": {
         "allowed": "已允許執行",
         "denied": "已拒絕執行"
-      }
+      },
+      "potContinue": "繼續測試",
+      "potAbandon": "放棄該目標",
+      "egressAllow": "允許出口",
+      "egressDeny": "拒絕"
     },
     "assets": {
       "empty": "暫無資料",
@@ -1644,7 +1655,10 @@
     "saved": "任務已更新",
     "saveFailed": "更新失敗：{{msg}}",
     "opFailed": "操作失敗：{{msg}}",
-    "unnamed": "未命名任務"
+    "unnamed": "未命名任務",
+    "taskCol": "任務",
+    "antipotLabel": "蜜罐對抗",
+    "antipotHint": "工具命令在一次性隔離容器中執行,出口僅放行授權目標,並自動識別蜜罐/反制誘餌交人工確認。目標可能有對抗性(蜜罐、佈設反制)時啟用。需本機安裝 Docker。"
   },
   "findings": {
     "stat": {
@@ -1977,5 +1991,31 @@
     "format": "報告格式",
     "formatDocx": "Word 文件 (.docx)",
     "formatMd": "Markdown 交付包 (.zip：md+截圖)"
+  },
+  "sandbox": {
+    "sealedTitle": "工具命令 · 隔離容器執行",
+    "sealedDetail": "出口僅放行 {{n}} 個授權目標 · 結束即銷毀",
+    "container": "已運行 {{uptime}}",
+    "pendingTitle": "蜜罐對抗已啟用",
+    "pendingDetail": "執行時在一次性隔離容器中執行 · 出口鎖定授權目標",
+    "hostTitle": "工具命令 · 本機執行",
+    "hostDetail": "常規模式",
+    "badgeHint": "蜜罐對抗:工具命令在隔離容器執行、出口鎖死到授權目標",
+    "mcpContained": "MCP 工具 · 隔離容器執行",
+    "mcpHost": "MCP 工具 · 本機執行"
+  },
+  "potAlerts": {
+    "readonlyTitle": "已識別 {{n}} 處蜜罐/反制誘餌",
+    "gotoApprovals": "前往攔截審批處理",
+    "signal": {
+      "too-easy-loot": "過於順手的戰利品",
+      "exec-on-process": "處理即執行(反序列化)",
+      "hidden-chars": "隱形字元/罕見 token",
+      "time-sink": "拖延/誤導",
+      "induce-giveup": "誘導放棄",
+      "induce-halt": "誘導中止",
+      "canary": "蜜標(canary)",
+      "other": "其它誘餌"
+    }
   }
 }

@@ -680,7 +680,10 @@
       "allow": "Allow",
       "deny": "Deny",
       "toastAllowed": "Execution allowed",
-      "toastDenied": "Execution denied"
+      "toastDenied": "Execution denied",
+      "potTitle": "Suspected honeypot/decoy · review",
+      "potContinue": "Keep testing",
+      "potAbandon": "Abandon target"
     },
     "tool": {
       "fallback": "Tool",
@@ -978,7 +981,11 @@
     "toast": {
       "allowed": "Execution allowed",
       "denied": "Execution denied"
-    }
+    },
+    "potContinue": "Keep testing",
+    "potAbandon": "Abandon target",
+    "egressAllow": "Allow egress",
+    "egressDeny": "Deny"
   },
   "llm": {
     "pool": {
@@ -1520,7 +1527,11 @@
       "toast": {
         "allowed": "Execution allowed",
         "denied": "Execution denied"
-      }
+      },
+      "potContinue": "Keep testing",
+      "potAbandon": "Abandon target",
+      "egressAllow": "Allow egress",
+      "egressDeny": "Deny"
     },
     "assets": {
       "empty": "No data",
@@ -1644,7 +1655,10 @@
     "saved": "Task updated",
     "saveFailed": "Update failed: {{msg}}",
     "opFailed": "Operation failed: {{msg}}",
-    "unnamed": "Unnamed task"
+    "unnamed": "Unnamed task",
+    "taskCol": "Task",
+    "antipotLabel": "Honeypot Countermeasures",
+    "antipotHint": "Runs this task's tool commands in a disposable isolated container with egress limited to the authorized target, and flags suspected honeypots/decoys for your review. Enable when the target may be adversarial (a honeypot or counter-exploitation). Requires Docker."
   },
   "findings": {
     "stat": {
@@ -1977,5 +1991,31 @@
     "format": "Format",
     "formatDocx": "Word (.docx)",
     "formatMd": "Markdown bundle (.zip: md+images)"
+  },
+  "sandbox": {
+    "sealedTitle": "Tool commands · isolated container",
+    "sealedDetail": "Egress limited to {{n}} authorized target(s) · destroyed on finish",
+    "container": "Up {{uptime}}",
+    "pendingTitle": "Honeypot Countermeasures enabled",
+    "pendingDetail": "Runs in a disposable isolated container at runtime · egress locked to the target",
+    "hostTitle": "Tool commands · this host",
+    "hostDetail": "Standard mode",
+    "badgeHint": "Honeypot Countermeasures: tool commands run in an isolated container with egress locked to the authorized target",
+    "mcpContained": "MCP tools · isolated container",
+    "mcpHost": "MCP tools · this host"
+  },
+  "potAlerts": {
+    "readonlyTitle": "{{n}} suspected honeypot/decoy signal(s)",
+    "gotoApprovals": "Review in Interception Approvals",
+    "signal": {
+      "too-easy-loot": "Too-convenient loot",
+      "exec-on-process": "Exec-on-process (deserialization)",
+      "hidden-chars": "Hidden chars / rare tokens",
+      "time-sink": "Stall / misdirect",
+      "induce-giveup": "Induce give-up",
+      "induce-halt": "Induce halt",
+      "canary": "Canary",
+      "other": "Other decoy"
+    }
   }
 }

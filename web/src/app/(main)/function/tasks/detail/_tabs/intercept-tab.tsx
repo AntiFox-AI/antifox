@@ -162,10 +162,10 @@ export function InterceptTab({ taskId }: Props) {
                   <TableCell className="text-right">
                     <div className="flex justify-end gap-1">
                       <Button size="sm" className="h-7 px-2 text-xs" disabled={deciding === row.id} onClick={() => decide(row.id, "allowed")}>
-                        <CheckIcon className="mr-1 h-3 w-3" />{tr("taskDetail.intercept.allow")}
+                        <CheckIcon className="mr-1 h-3 w-3" />{tr(row.tool_name === "report_suspected_pot" ? "taskDetail.intercept.potContinue" : row.tool_name === "egress_target" ? "taskDetail.intercept.egressAllow" : "taskDetail.intercept.allow")}
                       </Button>
                       <Button size="sm" variant="destructive" className="h-7 px-2 text-xs" disabled={deciding === row.id} onClick={() => decide(row.id, "denied")}>
-                        <XIcon className="mr-1 h-3 w-3" />{tr("taskDetail.intercept.deny")}
+                        <XIcon className="mr-1 h-3 w-3" />{tr(row.tool_name === "report_suspected_pot" ? "taskDetail.intercept.potAbandon" : row.tool_name === "egress_target" ? "taskDetail.intercept.egressDeny" : "taskDetail.intercept.deny")}
                       </Button>
                     </div>
                   </TableCell>

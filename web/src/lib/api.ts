@@ -14,7 +14,7 @@ import type {
   PromptVersion, MCPServer, MCPStat, MCPStatsResp, MCPTool, SkillItem, SkillStatsResp, TokenUsage, TokenTotal, DailyTokenBucket,
   Tool, Conversation, AgentTrigger,
   InterceptRule, InterceptPending, InterceptApprovalRow,
-  TaskAssetView, SSProject, SSTask, ConvTokenSummary,
+  TaskAssetView, SSProject, SSTask, ConvTokenSummary, SandboxStatus, PotAlert,
   RBACUser, RBACRole, RBACMe, AuditLog, ReportJob, Enrichment, FindingDetailResp, EnrichJob, FindingEvidenceItem,
   ReportSettings, ReportRecord, ReportTemplate,
   KnowledgeDoc, KnowledgeHit, KnowledgeConfig, KnowledgeLog, ProjectDocCard,
@@ -111,8 +111,8 @@ export const api = {
 
   // ---- tasks ----
   tasks: () => get<{ tasks: Task[]; active: string }>("/tasks").then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
-  createTask: (name: string, description: string, goal: string, llmProfileId?: number, timeoutSeconds?: number, egress?: string, draftId?: string) =>
-    post<Task>("/tasks", { name, description, goal, llm_profile_id: llmProfileId ?? null, timeout_seconds: timeoutSeconds ?? 0, egress: egress ?? "", draft_id: draftId ?? "" }),
+  createTask: (name: string, description: string, goal: string, llmProfileId?: number, timeoutSeconds?: number, egress?: string, antipot?: boolean, draftId?: string) =>
+    post<Task>("/tasks", { name, description, goal, llm_profile_id: llmProfileId ?? null, timeout_seconds: timeoutSeconds ?? 0, egress: egress ?? "", antipot: antipot ?? false, draft_id: draftId ?? "" }),
   // ---- project knowledge (新建任务上传的授权书/范围/评分规则/已获取凭据；确定性注入 planner/worker) ----
   uploadProjectDoc: async (file: File, draftId: string, toRag: boolean) => {
     const fd = new FormData();
@@ -133,7 +133,7 @@ export const api = {
     get<{ docs: ProjectDocCard[] }>(`/tasks/${taskId}/project-docs`).then((r) => arr(r.docs)),
   deleteTask: (id: string) => del<{ deleted: number }>(`/tasks/${id}`),
   controlTask: (id: string, action: "pause" | "resume" | "rerun") => post<{ id: string; paused: boolean; status?: string }>(`/tasks/${id}/control`, { action }),
-  updateTask: (id: string, body: { name?: string; description?: string; goal?: string; timeout_seconds?: number; llm_profile_id?: number | null; egress?: string }) =>
+  updateTask: (id: string, body: { name?: string; description?: string; goal?: string; timeout_seconds?: number; llm_profile_id?: number | null; egress?: string; antipot?: boolean }) =>
     patch<{ id: string; ok: boolean }>(`/tasks/${id}`, body),
   setActive: (id: string) => post<{ active: string }>("/active", { id }),
   // ---- stats ----
@@ -183,6 +183,8 @@ export const api = {
   frontier: (task?: string) => get<TaskNode[]>(`/exploration/frontier${tq(task)}`).then(arr),
   findings: (task?: string) => get<Finding[]>(`/exploration/findings${tq(task)}`).then(arr),
   intents: (task?: string) => get<TaskNode[]>(`/exploration/intents${tq(task)}`).then(arr),
+  sandboxStatus: (id: string) => get<SandboxStatus>(`/tasks/${id}/sandbox`),
+  potAlerts: (id: string) => get<PotAlert[]>(`/tasks/${id}/pot-alerts`).then(arr),
   tokenStats: (task?: string) =>
     get<{ workers: TokenUsage[]; total: TokenTotal }>(`/exploration/tokens${tq(task)}`).then((r) => ({
       workers: arr(r.workers),
