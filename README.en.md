@@ -27,7 +27,7 @@ Unlike most automated pentest tools that are "great at discovery, but stop at di
 
 ## Honeypot Countermeasures (new in v2.3)
 
-An autonomous pentest agent is itself a target. Defenders plant honeypots and decoys in simulated environments to lure the agent into running their code while it processes "loot" or reads target content, into shutting itself down, or into leaking its plan back to them — none of which relies on a prompt-injection bug; it exploits the agent's built-in habit of acting on whatever it fetches and obeying whatever it reads. AntiFox splits the defense into two layers.
+In red-team engagements and authorized penetration tests, target environments increasingly carry honeypots, decoys, and traps built to derail automated agents. These rarely rely on a specific bug — they exploit an agent's built-in habit of acting on whatever it fetches and obeying whatever it reads: at the mild end they skew its judgment, lure it onto worthless fake attack surfaces, and burn its budget; at the worse end they push it into shutting itself down, or into being manipulated while it processes what the target returned — turning an assessment that should run cleanly into one that gets sidetracked or stalls. Honeypot countermeasures exist for exactly this: to keep the platform steady in trap-laden targets — not misled, not blocked, and not turned against itself — so it stays locked on the real attack surface. The defense has two layers.
 
 **Provenance isolation (always on, zero impact on normal testing).** Everything the target returns is treated as data and never reaches the agent's control plane (shutdown, authorized scope, task termination, finding verdicts). The platform's own control messages carry a per-process signature, and target content is sanitized before it enters the exploration graph — so a "platform-sounding" stop or out-of-scope order hidden in a page body is not believed, and the agent's plan cannot leak out over a request.
 
@@ -70,6 +70,8 @@ v2.0 is about one thing — **turning "can find it" into "can deliver it."** The
 ## Quick Start
 
 Requires **PostgreSQL**; exploration needs an **LLM** (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, or configure it in the UI). Generating `.docx` reports needs `python3` + `python-docx` (bundled in the Docker image).
+
+> **About Docker**: the platform itself and one-click updates need only PostgreSQL — **no Docker required**. Only **honeypot countermeasures** (optional, per-task) needs Docker on the host; once enabled, the isolation sandbox image `ghcr.io/antifox-ai/antifox-kali` is pulled from ghcr automatically on first use, with no manual build.
 
 ### Option 1: One-command Docker deploy (recommended)
 
@@ -126,7 +128,7 @@ Building on its solid foundation (exploration-graph engine, MITM traffic recordi
 
 | Area | Details |
 | --- | --- |
-| **Honeypot countermeasures** | Always-on provenance isolation (target content never reaches the control plane) + optional disposable isolation sandbox with egress lockdown + cognitive layer and human approval |
+| **Honeypot countermeasures** | Keep testing on track in trap-laden targets — not misled, blocked, or counter-exploited: always-on provenance isolation + optional disposable isolation sandbox with egress lockdown + cognitive layer and human approval |
 | **Evidence-driven delivery** | Reproduction captured in place, findings laid out as a kill chain, every step auto-linked to its real packet (syntax highlight / body search / match counts) |
 | **Human-grade reports** | AI narrative + python-docx into delivery-grade .docx (cover / TOC / page numbers / per-vuln tables), full report in zh / zh-TW / en |
 | Report management | Org settings, named templates (issuer / logo / personnel / CVSS), per-task generation, select which findings to include |
