@@ -25,7 +25,17 @@ AntiFox is an AI-driven autonomous penetration testing platform. Given an author
 
 Unlike most automated pentest tools that are "great at discovery, but stop at discovery," AntiFox puts its weight on **delivery** — turning what the AI finds into a report that an engineer can understand, reproduce, back with evidence, and hand straight to the client.
 
-## ✨ What's New in v2.0: Evidence-Driven Delivery
+## Honeypot Countermeasures (new in v2.3)
+
+An autonomous pentest agent is itself a target. Defenders plant honeypots and decoys in simulated environments to lure the agent into running their code while it processes "loot" or reads target content, into shutting itself down, or into leaking its plan back to them — none of which relies on a prompt-injection bug; it exploits the agent's built-in habit of acting on whatever it fetches and obeying whatever it reads. AntiFox splits the defense into two layers.
+
+**Provenance isolation (always on, zero impact on normal testing).** Everything the target returns is treated as data and never reaches the agent's control plane (shutdown, authorized scope, task termination, finding verdicts). The platform's own control messages carry a per-process signature, and target content is sanitized before it enters the exploration graph — so a "platform-sounding" stop or out-of-scope order hidden in a page body is not believed, and the agent's plan cannot leak out over a request.
+
+**Honeypot sandbox (per task, off by default, requires Docker).** When enabled, that task's workers run inside a disposable isolated container: egress is locked through a gateway to the authorized target (any protocol to the target, everything else dropped), secret environment variables never enter the container, and MCP servers are confined there too. Even if the target really is a honeypot, its counter-code can neither reach the network nor touch the host.
+
+On top of these sits a cognitive layer: the agent reasons about whether something is a decoy before acting on it, and on spotting one it does not retreat — it records intel and keeps testing the real attack surface; a confirmed honeypot goes to human approval, where a person decides whether to press on or pull back. Whether to enable honeypot countermeasures is left to human judgment — with it off, the main path pulls in no extra dependencies and keeps only the always-on provenance-isolation baseline.
+
+## Evidence-Driven Delivery (v2.0)
 
 v2.0 is about one thing — **turning "can find it" into "can deliver it."** The agent fixes the reproduction steps and evidence in place while it works, so the engineer's job shifts from "assembling a report from scratch" to "verify and confirm."
 
@@ -116,11 +126,12 @@ Building on its solid foundation (exploration-graph engine, MITM traffic recordi
 
 | Area | Details |
 | --- | --- |
+| **Honeypot countermeasures** | Always-on provenance isolation (target content never reaches the control plane) + optional disposable isolation sandbox with egress lockdown + cognitive layer and human approval |
 | **Evidence-driven delivery** | Reproduction captured in place, findings laid out as a kill chain, every step auto-linked to its real packet (syntax highlight / body search / match counts) |
 | **Human-grade reports** | AI narrative + python-docx into delivery-grade .docx (cover / TOC / page numbers / per-vuln tables), full report in zh / zh-TW / en |
 | Report management | Org settings, named templates (issuer / logo / personnel / CVSS), per-task generation, select which findings to include |
 | Deeper vuln management | AI enrichment into structured data (CVSS / impact / fix / structured reproduction), 4 severity levels, batch enrichment, session finding capture |
-| Trilingual i18n | Full UI in Simplified Chinese / Traditional Chinese / English |
+| Multilingual UI | UI in Simplified Chinese / Traditional Chinese / English / Japanese / Korean (reports in zh / zh-TW / en) |
 | Multi-user RBAC | Visual permission-matrix custom roles, system roles, resource-level scope, login audit |
 | Knowledge-base RAG | Global + per-task two-tier pgvector retrieval augmentation for agents |
 | One-click update | Check for and install a new version from GitHub Releases (SHA256 verify / atomic swap / auto-rollback) right from System Settings — your data is untouched |
@@ -160,6 +171,7 @@ flowchart TB
 - Dual-graph: global asset graph + per-task exploration graph, linked by anchors
 - Multi-agent orchestration: event-driven engine, planner produces intents / N workers execute / mainagent is the human interface
 - Evidence-driven delivery: reproduction captured in place, findings as a kill chain, every step linked to its real packet
+- Honeypot countermeasures: always-on provenance isolation + optional disposable isolation sandbox with egress lockdown + cognitive layer and human approval
 - Human-grade trilingual reports: AI narrative + python-docx delivery-grade .docx
 - MITM traffic recording, rule-based HITL interception, MCP / Skill extension system, pgvector knowledge base
 
