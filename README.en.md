@@ -33,7 +33,15 @@ In red-team engagements and authorized penetration tests, target environments in
 
 **Honeypot sandbox (per task, off by default, requires Docker).** When enabled, that task's workers run inside a disposable isolated container: egress is locked through a gateway to the authorized target (any protocol to the target, everything else dropped), secret environment variables never enter the container, and MCP servers are confined there too. Even if the target really is a honeypot, its counter-code can neither reach the network nor touch the host.
 
+<div align="center">
+<img src="screenshots/antipot-sandbox.png" alt="Workers run in a disposable isolated container, egress locked to the authorized target, destroyed on completion" width="820" />
+</div>
+
 On top of these sits a cognitive layer: the agent reasons about whether something is a decoy before acting on it, and on spotting one it does not retreat — it records intel and keeps testing the real attack surface; a confirmed honeypot goes to human approval, where a person decides whether to press on or pull back. Whether to enable honeypot countermeasures is left to human judgment — with it off, the main path pulls in no extra dependencies and keeps only the always-on provenance-isolation baseline.
+
+<div align="center">
+<img src="screenshots/antipot-toggle.png" alt="Enable honeypot countermeasures per task when creating it" width="680" />
+</div>
 
 ## Evidence-Driven Delivery (v2.0)
 
