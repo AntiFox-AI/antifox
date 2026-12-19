@@ -70,6 +70,22 @@ type QueryInput struct {
 	// environments (foreground + background). Empty = inherit unchanged.
 	BashEnv []string
 
+	// Sandbox, when set, runs command execution inside an isolated environment
+	// (e.g. a disposable container) instead of on the host. nil = host.
+	Sandbox tool.Sandbox
+
+	// ControlSecret, when set, enables authority containment (baseline, always-on):
+	// genuine platform control messages (hook blocks, permission denials) are stamped
+	// with it so the agent can tell them from a target page impersonating a control, and
+	// target-sourced tool output is wrapped as untrusted data with the secret/markers
+	// stripped. Empty = disabled (behavior unchanged). See provenance.go.
+	ControlSecret string
+
+	// UntrustedOutput reports whether a tool's output is target-sourced data that must be
+	// wrapped as untrusted (e.g. WebFetch/Bash/traffic). nil = wrap nothing. Only takes
+	// effect when ControlSecret is set.
+	UntrustedOutput func(toolName string) bool
+
 	// Permission policy.
 	PermissionMode     permission.Mode
 	PermissionModeFunc func() permission.Mode

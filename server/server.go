@@ -384,6 +384,7 @@ func (s *Server) buildPlannerWorker(prov llm.Provider, cfg agent.Config) (*agent
 	wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
 	wk.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	wk.SetTrafficResolver(s.resolveFindingTraffic) // record-time: resolve finding steps → traffic exchange ids
+	wk.SetPotApprover(s.approvePotDecision)        // 反pot HITL: report_suspected_pot → 审批「继续挖/放弃」
 	wk.SetProjectDocsResolver(s.taskProjectDocsBlock) // inject 项目资料(授权/范围/规则) into worker SYSTEM
 	wk.SetMemory(memory.NewStore(filepath.Join(s.m.dir, "memory")))
 	wk.SetWebSearch(s.webSearchFor("worker"))
@@ -602,6 +603,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/tasks/project-docs", s.deleteDraftProjectDoc)
 	mux.HandleFunc("GET /api/tasks/{id}/project-docs", s.listTaskProjectDocs)
 	mux.HandleFunc("GET /api/tasks/{id}", s.getTask)
+	mux.HandleFunc("GET /api/tasks/{id}/sandbox", s.taskSandbox)
+	mux.HandleFunc("GET /api/tasks/{id}/pot-alerts", s.taskPotAlerts)
 	mux.HandleFunc("POST /api/tasks/{id}/control", s.control)
 	mux.HandleFunc("PATCH /api/tasks/{id}", s.editTask)
 	mux.HandleFunc("POST /api/active", s.setActive)
@@ -961,6 +964,7 @@ type editTaskReq struct {
 	TimeoutSeconds int    `json:"timeout_seconds"`
 	LLMProfileID   *int64 `json:"llm_profile_id,omitempty"`
 	Egress         string `json:"egress"`
+	AntiPot        bool   `json:"antipot"`
 }
 
 // editTask edits a task's fields in place (免删重建). name/timeout/LLM take effect
@@ -987,7 +991,7 @@ func (s *Server) editTask(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.m.UpdateTask(t.ID, strings.TrimSpace(req.Name), req.Description, req.Goal, strings.TrimSpace(req.Egress), req.TimeoutSeconds, req.LLMProfileID); err != nil {
+	if err := s.m.UpdateTask(t.ID, strings.TrimSpace(req.Name), req.Description, req.Goal, strings.TrimSpace(req.Egress), req.TimeoutSeconds, req.LLMProfileID, req.AntiPot); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -1012,6 +1016,19 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	case "pause":
 		s.engine.Pause(t.ID)
 	case "resume":
+		// 终态任务(done/timeout/failed…)单纯 un-pause 不会重新规划——plannerLoop 对终态直接跳过，
+		// resume 却返回"假成功"(paused:false)让 UI 以为已恢复，实则任务永不续跑。终态时按 rerun 语义
+		// 重激活(重置状态为 running + 清 first_run_at/deadline)，使"恢复"对任何状态都能真正续跑。
+		if isTerminalStatus(t.Status) {
+			if err := s.m.ReactivateTask(t.ID); err != nil {
+				writeErr(w, 500, "reactivate: "+err.Error())
+				return
+			}
+			s.engine.Rerun(s.ctx, t)
+			log.Printf("[task] #%s 恢复(终态→重激活续跑)", t.ID)
+			writeJSON(w, 200, map[string]any{"id": t.ID, "paused": false, "status": "running"})
+			return
+		}
 		s.engine.Run(s.ctx, t) // ensure loops are alive, then un-pause + nudge
 		s.engine.Resume(t)
 	case "rerun":
@@ -1167,6 +1184,7 @@ type createTaskReq struct {
 	LLMProfileID   *int64 `json:"llm_profile_id,omitempty"` // 指定运行本任务的 LLM 配置;省略/null=用激活配置
 	TimeoutSeconds int    `json:"timeout_seconds"`          // 任务级超时(秒);0/省略=不限时
 	Egress         string `json:"egress"`                   // 出口代理:''=跟随全局|'direct'=直连|'proxy'=走全局代理
+	AntiPot        bool   `json:"antipot"`                  // 反pot 对抗:worker 跑一次性 Docker 沙箱(需 Docker)
 	DraftID        string `json:"draft_id,omitempty"`       // 新建任务上传的项目资料暂存 key；建任务后绑定到本任务
 }
 
@@ -1190,7 +1208,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	if req.TimeoutSeconds < 0 {
 		req.TimeoutSeconds = 0
 	}
-	t, err := s.m.CreateTask(strings.TrimSpace(req.Name), req.Description, req.Goal, strings.TrimSpace(req.Egress), req.LLMProfileID, req.TimeoutSeconds)
+	t, err := s.m.CreateTask(strings.TrimSpace(req.Name), req.Description, req.Goal, strings.TrimSpace(req.Egress), req.LLMProfileID, req.TimeoutSeconds, req.AntiPot)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -1344,6 +1362,51 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, t)
+}
+
+// taskSandbox reports the live anti-pot sandbox status for a task, powering the UI
+// "worker is executing in an isolated sandbox" indicator.
+func (s *Server) taskSandbox(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.m.Task(r.PathValue("id"))
+	if !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	container, image, targets, sealed, started, active := s.engine.SandboxStatus(t.ID)
+	// 反pot MCP 执行位置:anti-pot 任务 + 配了 MCP 运行时镜像 → MCP 入隔离容器(connectMCPForAgent)。
+	mcpImage := ""
+	if v, ok, _ := s.m.pg.GetSetting(settingAntiPotMCPImage); ok {
+		mcpImage = strings.TrimSpace(v)
+	}
+	mcpContained := t.AntiPot && mcpImage != ""
+	writeJSON(w, 200, SandboxStatusDTO{
+		AntiPot:      t.AntiPot,
+		Active:       active,
+		Sealed:       sealed,
+		Image:        image,
+		Container:    container,
+		TargetCount:  targets,
+		StartedUnix:  started,
+		MCPContained: mcpContained,
+		MCPImage:     mcpImage,
+	})
+}
+
+// taskPotAlerts lists the suspected-honeypot / counter-exploitation decoys this task
+// identified (report_suspected_pot → pot_signal facts), powering the 作战台 反制告警
+// panel where the human can choose to 收手. Empty for tasks that never tripped one.
+func (s *Server) taskPotAlerts(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.m.Task(r.PathValue("id"))
+	if !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	alerts, err := t.Store.PotAlerts(200)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, alerts)
 }
 
 
@@ -1795,7 +1858,7 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{
 		"enabled":       s.m.TrafficEnabled(), // reflect the capture toggle
-		"proxy":         s.m.ProxyAddr(),
+		"proxy":         redactProxyCred(s.m.ProxyAddr()), // never surface the Basic proxy credential
 		"count":         count,   // total recorded (unfiltered)
 		"total":         matched, // rows matching the current filter (for pagination)
 		"page":          page,

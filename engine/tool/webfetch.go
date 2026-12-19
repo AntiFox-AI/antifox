@@ -18,6 +18,11 @@ import (
 	"golang.org/x/net/html"
 )
 
+// webFetchUA is the User-Agent sent on fetched requests. A common, current browser string
+// (not a tool-specific token): it blends with ordinary traffic, avoids UA-based blocking by
+// targets/WAFs, and leaks nothing identifying about the client over the wire.
+const webFetchUA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
 // WebFetchConfig tunes the network behavior of a WebFetch tool.
 type WebFetchConfig struct {
 	// Proxy, when set, routes requests through this http(s) proxy URL. Empty = direct.
@@ -185,14 +190,14 @@ func webFetchRunner(cfg WebFetchConfig) func(context.Context, json.RawMessage, *
 		if err != nil {
 			return Errorf("Error: " + err.Error()), nil
 		}
-		req.Header.Set("user-agent", "antifox/1.0")
+		req.Header.Set("user-agent", webFetchUA)
 		resp, err := client.Do(req)
 		// One direct retry when the proxied attempt failed for a proxy-caused reason.
 		// A non-proxy error (bad host, caller timeout/cancel) is returned as-is — a
 		// direct retry wouldn't fix it. The direct response is NOT captured by the proxy.
 		if err != nil && direct != nil && proxyLikelyErr(err) {
 			if r2, e2 := http.NewRequestWithContext(cctx, http.MethodGet, in.URL, nil); e2 == nil {
-				r2.Header.Set("user-agent", "antifox/1.0")
+				r2.Header.Set("user-agent", webFetchUA)
 				if resp2, err2 := direct.Do(r2); err2 == nil {
 					resp, err = resp2, nil
 				} else {

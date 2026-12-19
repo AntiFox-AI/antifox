@@ -34,7 +34,7 @@ func TestRenderSystemOverrideAndFallback(t *testing.T) {
 	// full plannerSystem path: DB body [A] is honored, then the code-owned tail
 	// [C] (中间产物输出规约) is ALWAYS appended — editing the body can't drop it.
 	PromptOverride = func(k string) (string, bool) { return "PLANNER {{.Goal}}", true }
-	got := plannerSystem("拿下X", "/data")
+	got := plannerSystem("拿下X", "/data", false)
 	if !strings.HasPrefix(got, "PLANNER 拿下X") {
 		t.Fatalf("plannerSystem body not honored: %q", got)
 	}
@@ -47,7 +47,7 @@ func TestRenderSystemOverrideAndFallback(t *testing.T) {
 	PromptOverride = func(k string) (string, bool) {
 		return "{{if .ProxyAddr}}走代理 {{.ProxyAddr}}{{else}}手动{{end}}", true
 	}
-	withProxy := workerSystem("127.0.0.1:8080", "/data")
+	withProxy := workerSystem("127.0.0.1:8080", "/data", false)
 	if !strings.HasPrefix(withProxy, "走代理 127.0.0.1:8080") {
 		t.Fatalf("worker proxy branch body: %q", withProxy)
 	}
@@ -57,11 +57,32 @@ func TestRenderSystemOverrideAndFallback(t *testing.T) {
 	if !strings.Contains(withProxy, "中间产物输出规约") {
 		t.Fatalf("worker missing artifact tail: %q", withProxy)
 	}
-	noProxy := workerSystem("", "/data")
+	noProxy := workerSystem("", "/data", false)
 	if !strings.HasPrefix(noProxy, "手动") {
 		t.Fatalf("worker no-proxy branch body: %q", noProxy)
 	}
 	if strings.Contains(noProxy, "traffic_search") {
 		t.Fatalf("worker without proxy must NOT inject trafficTool: %q", noProxy)
+	}
+}
+
+// 反pot 认知层：仅当 antipot=true 时，worker/planner 的 system 才追加反欺骗块；
+// 普通任务绝不含，确保主线测试行为零变化。
+func TestDeceptionAwareBlockOnlyWhenAntiPot(t *testing.T) {
+	t.Cleanup(func() { PromptOverride = nil })
+	PromptOverride = nil // 用内置默认模板
+
+	const marker = "反欺骗模式"
+	if strings.Contains(workerSystem("127.0.0.1:8080", "/data", false), marker) {
+		t.Fatal("普通任务 worker system 不应含反欺骗块")
+	}
+	if !strings.Contains(workerSystem("127.0.0.1:8080", "/data", true), marker) {
+		t.Fatal("反pot 任务 worker system 应含反欺骗块")
+	}
+	if strings.Contains(plannerSystem("拿下X", "/data", false), marker) {
+		t.Fatal("普通任务 planner system 不应含反欺骗块")
+	}
+	if !strings.Contains(plannerSystem("拿下X", "/data", true), marker) {
+		t.Fatal("反pot 任务 planner system 应含反欺骗块")
 	}
 }

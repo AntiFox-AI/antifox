@@ -8,6 +8,7 @@ package tool
 import (
 	"context"
 	"encoding/json"
+	"os/exec"
 
 	"antifox/engine/llm"
 	"antifox/engine/permission"
@@ -38,6 +39,41 @@ type ToolContext struct {
 	// unchanged. Used e.g. to route child-command HTTP through a proxy + trust a
 	// CA, without affecting the agent's own process.
 	Env []string
+	// Sandbox, when set, reroutes command execution (Bash) into an isolated
+	// environment — e.g. a disposable container — instead of running on the host,
+	// so a target that detonates code cannot touch the host. nil = run on the host.
+	Sandbox Sandbox
+}
+
+// Sandbox isolates command execution away from the host. When set on a ToolContext
+// it replaces the direct host exec with an equivalent that runs inside the sandbox
+// (e.g. `docker exec` into a disposable container with sealed egress). The returned
+// *exec.Cmd has Dir/Env configured; the caller sets Stdin/Stdout/Stderr and runs it.
+type Sandbox interface {
+	// Command builds an *exec.Cmd that runs `command` via `shell`+`flags` inside the
+	// sandbox, honoring the (logical) working directory and extra "KEY=VALUE" env.
+	Command(ctx context.Context, shell string, flags []string, command, workdir string, extraEnv []string) *exec.Cmd
+}
+
+// hostCmd builds the normal on-host command (shell -c command) with workdir + env.
+func hostCmd(ctx context.Context, shell string, flags []string, command, workdir string, extraEnv []string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, shell, append(flags, command)...)
+	if workdir != "" {
+		cmd.Dir = workdir
+	}
+	if env := withEnv(extraEnv); env != nil {
+		cmd.Env = env
+	}
+	return cmd
+}
+
+// execCmd builds a command either on the host or inside sb when non-nil. Single
+// chokepoint so every exec site gets sandbox routing consistently.
+func execCmd(ctx context.Context, sb Sandbox, shell string, flags []string, command, workdir string, extraEnv []string) *exec.Cmd {
+	if sb != nil {
+		return sb.Command(ctx, shell, flags, command, workdir, extraEnv)
+	}
+	return hostCmd(ctx, shell, flags, command, workdir, extraEnv)
 }
 
 func (tc *ToolContext) progress(msg string) {

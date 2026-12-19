@@ -186,6 +186,7 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 	default:
 		log.Printf("[deadline] task %s 收尾时已是终态,保留原状态", t.ID)
 	}
+	e.reapSandbox(t.ID) // 反pot: 超时终态同样销毁一次性沙箱
 }
 
 // runFinalPlannerRound drives exactly ONE terminal planner round with the

@@ -1,0 +1,27 @@
+#!/bin/sh
+# Offline `npx` shim for the anti-pot MCP sandbox (see deploy/mcp/Dockerfile).
+#
+# The egress-locked netns has no registry, so `npx @pkg ...` cannot fetch. This shim
+# shadows npx and maps a globally-PREINSTALLED MCP package to its bin, so the platform's
+# existing host command (`npx @playwright/mcp ...`) runs unchanged and offline. For the
+# browser MCP it also:
+#   - forces --no-sandbox: chromium runs as root in a --cap-drop ALL container, where its
+#     own setuid/userns sandbox cannot initialize; the container IS the sandbox.
+#   - re-points --proxy-server at $HTTP_PROXY (the container-reachable MITM proxy): the
+#     code strips the host's own --proxy-server (a host-loopback addr), and playwright's
+#     chromium needs the flag explicitly — it does not honor the HTTP_PROXY env var.
+# Add a case here for any further MCP server baked into the image.
+while [ "$1" = "-y" ] || [ "$1" = "--yes" ]; do shift; done
+case "$1" in
+  @playwright/mcp)
+    shift
+    set -- "$@" --no-sandbox
+    [ -n "$HTTP_PROXY" ] && set -- "$@" --proxy-server "$HTTP_PROXY"
+    exec playwright-mcp "$@" ;;
+  @modelcontextprotocol/server-filesystem)
+    # operate on the mounted per-task workdir ($PWD), not the host dir in the command
+    exec mcp-server-filesystem "$PWD" ;;
+  *)
+    echo "offline npx shim: package $1 is not preinstalled in this MCP image" >&2
+    exit 1 ;;
+esac

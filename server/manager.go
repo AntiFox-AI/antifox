@@ -12,9 +12,10 @@ import (
 	"sync"
 	"time"
 
-	actool "antifox/engine/tool"
 	"antifox/agent"
 	pgdb "antifox/db"
+	"antifox/engine/mcp"
+	actool "antifox/engine/tool"
 	"antifox/enrich"
 	"antifox/guard"
 	"antifox/intercept"
@@ -41,6 +42,7 @@ type Task struct {
 	FirstRunAt     int64                  `json:"first_run_at,omitempty"`
 	DeadlineAt     int64                  `json:"deadline_at,omitempty"`
 	Egress         string                 `json:"egress,omitempty"` // 出口代理:''=跟随全局|'direct'=直连|'proxy'=走全局代理
+	AntiPot        bool                   `json:"antipot"`          // 反pot 对抗:worker 命令跑一次性 Docker 沙箱(出口锁死授权目标)，防目标反制
 	Store          *pgdb.ExplorationStore `json:"-"`
 	Guard          *guard.Guard           `json:"-"`
 	notify         chan struct{}
@@ -58,8 +60,8 @@ type Manager struct {
 	dir         string
 	pg          *pgdb.DB
 	assets      *pgdb.AssetStore
-	traffic     *traffic.Traffic    // process-wide recording proxy (may be nil)
-	enrich      *enrich.Engine      // engine-side asset auto-completion (DNS/HTTP)
+	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
+	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
 	interceptor *intercept.Interceptor // user-configured tool-call interception rules
 
 	mu        sync.RWMutex
@@ -73,6 +75,19 @@ type Manager struct {
 	braveKey         string
 	tavilyKey        string
 	webSearchProxy   string
+	// egress scope allowlist cache (for the traffic proxy's out-of-scope auditing);
+	// see egress_scope.go. Guarded by its own mutex to avoid holding mu during DB hits.
+	egressMu        sync.Mutex
+	egressHosts     map[string]struct{}
+	egressLoopPorts map[string]struct{} // host-gateway ports a running anti-pot task authorizes (loopback targets); refreshed with egressHosts
+	egressAntiPot   string              // cached id of a running anti-pot task ("" = none); refreshed with egressHosts
+	egressExpires   time.Time
+	// 反pot HITL 出口审批（egress_scope.go）：enforce 模式下未授权出口主机 → 开审批卡
+	// + 403 待批；人批准后 host 进 egressApproved → agent 重试通过。按任务键，终态/Rerun 清。
+	// egressAsking 防同 (task,host) 重复建 pending。都在 egressApprMu 下读写。
+	egressApprMu   sync.Mutex
+	egressApproved map[string]map[string]bool // taskID -> host -> true（人已批准出口）
+	egressAsking   map[string]map[string]bool // taskID -> host -> true（pending 已建，dedup）
 }
 
 // Settings keys the UI toggles at runtime.
@@ -132,6 +147,11 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
+	// Strip platform secrets (DB DSN, LLM/cloud/git keys, JWT…) from the env
+	// inherited by every agent-spawned subprocess, so a detonated target can't
+	// exfiltrate them. Layered proxy/CA/TOOL_ vars are added after filtering.
+	actool.EnvFilter = scrubSecretEnv
+	mcp.EnvFilter = scrubSecretEnv // same scrub for spawned stdio MCP servers (browser/filesystem/…)
 	dsn, source, err := pgdb.DSN()
 	if err != nil {
 		return nil, err
@@ -153,9 +173,10 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			log.Printf("[traffic] disabled: %v", err)
 		} else {
 			m.traffic = tr
-			m.applyGlobalProxy() // 恢复持久化的全局出口代理(作 MITM 上游)
+			tr.SetScopeChecker(m.egressScopeCheck) // 出口 scope 白名单（反pot 任务下强制，否则仅审计）
+			m.applyGlobalProxy()                   // 恢复持久化的全局出口代理(作 MITM 上游)
 			go func() {
-				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
+				log.Printf("[traffic] recording proxy on %s (loopback/private clients only; set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, redactProxyCred(tr.ProxyAddr()))
 				if err := tr.Start(); err != nil {
 					log.Printf("[traffic] proxy stopped: %v", err)
 				}
@@ -350,7 +371,7 @@ func (m *Manager) syncBrowserMCPProxy() {
 		return
 	}
 	if proxy != "" {
-		log.Printf("[mcp] browser MCP 已挂捕获代理 %s (CA %s)", proxy, cert)
+		log.Printf("[mcp] browser MCP 已挂捕获代理 %s (CA %s)", redactProxyCred(proxy), cert)
 	} else {
 		log.Printf("[mcp] browser MCP 已移除捕获代理配置")
 	}
@@ -465,6 +486,17 @@ func (m *Manager) Assets() *pgdb.AssetStore  { return m.assets }
 func (m *Manager) PG() *pgdb.DB              { return m.pg }
 func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
 
+// redactProxyCred strips the "user:secret@" userinfo from a proxy URL so the
+// per-process Basic proxy credential never lands in logs or API responses.
+func redactProxyCred(u string) string {
+	if j := strings.Index(u, "://"); j >= 0 {
+		if at := strings.Index(u[j+3:], "@"); at >= 0 {
+			return u[:j+3] + u[j+3+at+1:]
+		}
+	}
+	return u
+}
+
 // ProxyAddr returns the recording proxy address agents route through — empty when
 // traffic capture is off, so no proxy is injected (agent runs direct, no recording).
 func (m *Manager) ProxyAddr() string {
@@ -548,19 +580,29 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		CompletedAt: unixOrZero(pt.CompletedAt), Status: pt.Status, ParentRef: pt.ParentRef,
 		LLMProfileID:   pt.LLMProfileID,
 		TimeoutSeconds: pt.TimeoutSeconds, FirstRunAt: unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
-		Egress: pt.Egress,
-		Store:  store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
+		Egress: pt.Egress, AntiPot: pt.AntiPot,
+		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
 	}
+}
+
+// wireTaskGuard attaches runtime detectors to a task's Guard that depend on Manager state —
+// currently the anti-pot ④ tarpit detector (fed by the traffic proxy). No-op when capture off.
+func (m *Manager) wireTaskGuard(t *Task) {
+	if t == nil || t.Guard == nil || m.traffic == nil {
+		return
+	}
+	t.Guard.SetTarpitCheck(m.traffic.IsTarpit)
 }
 
 // CreateTask creates a task + its exploration and makes it active.
 // timeoutSeconds is the task-level wall-clock budget (0 = 不限时).
-func (m *Manager) CreateTask(name, description, goal, egress string, llmProfileID *int64, timeoutSeconds int) (*Task, error) {
-	pt, err := m.pg.CreateTask(name, description, goal, egress, llmProfileID, timeoutSeconds)
+func (m *Manager) CreateTask(name, description, goal, egress string, llmProfileID *int64, timeoutSeconds int, antipot bool) (*Task, error) {
+	pt, err := m.pg.CreateTask(name, description, goal, egress, llmProfileID, timeoutSeconds, antipot)
 	if err != nil {
 		return nil, err
 	}
 	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+	m.wireTaskGuard(t)
 	m.mu.Lock()
 	m.tasks[t.ID] = t
 	m.active = t.ID
@@ -570,7 +612,7 @@ func (m *Manager) CreateTask(name, description, goal, egress string, llmProfileI
 }
 
 // applyTaskEgress sets the MITM upstream per a task's egress choice, resolved against the
-// global proxy: 'direct' = force direct; '' (follow) / 'proxy' = the global proxy if set.
+// global proxy: 'direct' = force direct; ” (follow) / 'proxy' = the global proxy if set.
 // Called when a task is created or activated so its target traffic routes per the choice.
 // No-op without traffic capture. The MITM has a single shared upstream, so the active
 // task's choice wins — intended for sequential task runs, not concurrent tasks on
@@ -604,6 +646,7 @@ func (m *Manager) LoadExisting() []*Task {
 			continue
 		}
 		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+		m.wireTaskGuard(t)
 		m.tasks[id] = t
 		loaded = append(loaded, t)
 	}
@@ -748,12 +791,12 @@ func (m *Manager) ReactivateTask(id string) error {
 }
 
 // UpdateTask edits a task's user-editable fields on PG + the in-memory handle.
-func (m *Manager) UpdateTask(id, name, description, goal, egress string, timeoutSeconds int, llmProfileID *int64) error {
+func (m *Manager) UpdateTask(id, name, description, goal, egress string, timeoutSeconds int, llmProfileID *int64, antipot bool) error {
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return err
 	}
-	if err := m.pg.UpdateTask(n, name, description, goal, egress, timeoutSeconds, llmProfileID); err != nil {
+	if err := m.pg.UpdateTask(n, name, description, goal, egress, timeoutSeconds, llmProfileID, antipot); err != nil {
 		return err
 	}
 	m.mu.Lock()
@@ -763,6 +806,7 @@ func (m *Manager) UpdateTask(id, name, description, goal, egress string, timeout
 		t.TimeoutSeconds = timeoutSeconds
 		t.LLMProfileID = llmProfileID
 		t.Egress = egress
+		t.AntiPot = antipot
 	}
 	m.mu.Unlock()
 	if active {

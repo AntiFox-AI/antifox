@@ -118,11 +118,18 @@ func (d *DB) CreateInterceptPending(ruleID, convID int64, taskID, agentName, too
 	if taskID != "" {
 		taskIDPtr = &taskID
 	}
+	// ruleID <= 0 → store rule_id NULL. Rule-driven asks always carry a real id; the
+	// anti-pot approval path (report_suspected_pot) has no backing rule, so passing 0
+	// must not violate the rule_id FK.
+	var ruleIDPtr *int64
+	if ruleID > 0 {
+		ruleIDPtr = &ruleID
+	}
 	var id int64
 	err := d.QueryRow(`
 INSERT INTO intercept_pending(rule_id, conversation_id, task_id, agent_name, tool_name, tool_input)
 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-		ruleID, convIDPtr, taskIDPtr, agentName, toolName, raw).Scan(&id)
+		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw).Scan(&id)
 	return id, err
 }
 

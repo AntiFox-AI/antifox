@@ -57,7 +57,8 @@ const mainAgentDefaultTmpl = `你是一个授权渗透测试系统的"主 agent"
 
 func mainAgentSystem(goal string) string {
 	// 主 agent 不执行、不产中间产物，故不附加 artifactSpec（那是 worker/pentest 的执行规约）。
-	return renderSystem("mainagent", mainAgentDefaultTmpl, MainVars{Goal: goal})
+	// 控制来源铁律(基座,常开)：主 agent 也会读 WebFetch/会话内容，同样需要来源意识。
+	return renderSystem("mainagent", mainAgentDefaultTmpl, MainVars{Goal: goal}) + authorityContainmentBlock()
 }
 
 // Chat handles one human message and returns the assistant reply. emit, if
@@ -97,7 +98,9 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, as *db.AssetStore, t
 		TavilySearchAPIKey: m.webSearch.TavilyKey,
 		WebSearchProxy:     m.webSearch.Proxy,
 		BashEnv:           proxyEnv(m.proxyAddr, m.proxyCACert), // Bash 子命令默认走代理+信任 CA
-		MaxTurns:          m.maxTurns,                           // 0 = unlimited (configurable in agent management)
+		ControlSecret:     controlSecret,                        // 授权容纳(基座,常开)
+		UntrustedOutput:   untrustedOutputTool,
+		MaxTurns:          m.maxTurns, // 0 = unlimited (configurable in agent management)
 		Compaction:        compactionConfig(m.window),           // long chats stay within the window
 		Todos:             actool.NewTodoStore(),                // 会话级临时待办（TodoWrite），纯规划用，退出即丢
 		// 命中预算(步数)→ SDK 跑收尾:向用户输出一句进展总结。Prompt 与收尾轮数可后台编辑(默认 5 轮)。

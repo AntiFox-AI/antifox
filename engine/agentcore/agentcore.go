@@ -145,6 +145,19 @@ type Options struct {
 	// e.g. to route child-command HTTP through a proxy and trust its CA.
 	BashEnv []string
 
+	// Sandbox, when set, runs command execution inside an isolated environment
+	// (e.g. a disposable container with sealed egress) instead of on the host.
+	// nil = run on the host. Used by anti-counter-exploitation ("反pot") tasks.
+	Sandbox tool.Sandbox
+
+	// ControlSecret enables authority containment (baseline): sign genuine platform
+	// control messages + wrap/sanitize target-sourced tool output. Empty = off.
+	ControlSecret string
+
+	// UntrustedOutput reports whether a tool's output is target-sourced data to wrap as
+	// untrusted (WebFetch/Bash/traffic). nil = wrap nothing.
+	UntrustedOutput func(toolName string) bool
+
 	// Transcript, when non-nil, persists the conversation to an append-only
 	// JSONL log so the session can be resumed (see Session.Resume). Subagents
 	// write their own sidechain files under the same store.
@@ -463,6 +476,9 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		MaxToolOutputChars: s.opts.MaxToolOutputChars,
 		Tasks:              s.tasks,
 		BashEnv:            s.opts.BashEnv,
+		Sandbox:            s.opts.Sandbox,
+		ControlSecret:      s.opts.ControlSecret,
+		UntrustedOutput:    s.opts.UntrustedOutput,
 		PermissionMode:     s.opts.PermissionMode,
 		Allowed:            s.opts.AllowedTools,
 		Disallowed:         s.opts.DisallowedTools,

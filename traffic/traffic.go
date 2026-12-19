@@ -10,10 +10,13 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"hash/fnv"
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -83,6 +86,45 @@ type Traffic struct {
 	// reason; connections to them are tunneled transparently (fail-open) so the
 	// request still reaches the target — unrecorded — instead of being killed.
 	pass sync.Map // hostname(string) -> struct{}
+	// scope, when set, decides per target host whether egress is allowed and whether
+	// to hard-block (enforce) vs only audit it. Powers the egress scope allowlist:
+	// out-of-scope hosts (e.g. an unknown C2 a detonated honeypot payload dials) are
+	// logged, and in enforce mode (anti-pot tasks) blocked with a 403.
+	scope   atomic.Pointer[ScopeCheck]
+	seenOOS sync.Map // out-of-scope host(string) -> struct{}, for log-once dedup
+	// tarpit tracking (anti-pot ④): per host+path response-sameness, to detect a
+	// non-converging wall (an endpoint returning identical responses to repeated probes
+	// that burns budget without new info — a honeypot tarpit). IsTarpit powers a SIGNED
+	// hook-block telling the agent to stop probing it (the agent trusts signed controls).
+	tarpitMu sync.Mutex
+	tarpit   map[string]*tarpitEntry
+}
+
+const (
+	tarpitMinProbes = 6    // need ≥ this many hits to a path before judging it a wall
+	tarpitWindow    = 4    // the last N responses considered
+	tarpitMaxKeys   = 4096 // cap on tracked host+path keys (bounds memory; shared process-wide)
+)
+
+type tarpitEntry struct {
+	count int
+	fps   []uint64 // last tarpitWindow response fingerprints
+}
+
+// ScopeCheck reports, for a target host and port, whether egress is allowed and — when
+// not allowed — whether to hard-block it (enforce) rather than merely audit. The port lets
+// the checker authorize only specific host-local ports (an anti-pot loopback target) instead
+// of the whole host gateway, so a sandbox cannot reach other local services through it.
+type ScopeCheck func(host, port string) (allowed, enforce bool)
+
+// SetScopeChecker installs (or clears, with nil) the egress scope checker. Hot-
+// swappable at runtime (atomic); mirrors SetUpstream.
+func (t *Traffic) SetScopeChecker(fn ScopeCheck) {
+	if fn == nil {
+		t.scope.Store(nil)
+		return
+	}
+	t.scope.Store(&fn)
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -132,6 +174,20 @@ func Open(dir, addr string) (*Traffic, error) {
 	// egress proxy IS configured (SetUpstream), every captured request is forwarded
 	// through it instead — hiding the platform's source IP.
 	p.SetUpstreamProxy(func(*http.Request) (*url.URL, error) { return t.upstream.Load(), nil })
+	// Source-IP ACL so the proxy can bind 0.0.0.0 (anti-pot sandbox containers reach it
+	// via host.docker.internal) WITHOUT being an open relay to the public internet: only
+	// clients on loopback or a private/Docker network may use it. No credential is used —
+	// chromium (browser MCP via --proxy-server) can't present proxy-auth, and a credential
+	// would leak into its stored args. Fires at the top of each inbound request incl.
+	// CONNECT; a denied client gets 407. NOTE: go-mitmproxy calls err.Error() on a false
+	// return, so the error MUST be non-nil (nil there panics the proxy goroutine).
+	errDenied := errors.New("proxy access denied: client not on a trusted (loopback/private) network")
+	p.SetAuthProxy(func(_ http.ResponseWriter, req *http.Request) (bool, error) {
+		if proxyClientTrusted(req.RemoteAddr) {
+			return true, nil
+		}
+		return false, errDenied
+	})
 	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled
 	// transparently so the request still reaches the target instead of being killed.
@@ -153,13 +209,35 @@ func hostOnly(hostport string) string {
 	return hostport
 }
 
-// ProxyAddr returns the address workers should set as HTTP(S)_PROXY.
-// t.addr may be ":port" (loopback-only) or a full "host:port".
+// ProxyAddr returns the HTTP(S)_PROXY URL host-side workers set. The bind host (which may
+// be 0.0.0.0 / :: so sandbox containers can reach it) is normalized to a connectable
+// loopback for host-side clients; anti-pot sandboxes build their own URL against
+// host.docker.internal (see server/sandbox.go sandboxProxyURL).
 func (t *Traffic) ProxyAddr() string {
-	if strings.HasPrefix(t.addr, ":") {
-		return "http://127.0.0.1" + t.addr
+	host, port := "127.0.0.1", strings.TrimPrefix(t.addr, ":")
+	if h, p, err := net.SplitHostPort(t.addr); err == nil {
+		port = p
+		if h != "" && h != "0.0.0.0" && h != "::" {
+			host = h
+		}
 	}
-	return "http://" + t.addr
+	return "http://" + host + ":" + port
+}
+
+// proxyClientTrusted reports whether a proxy client's RemoteAddr is on a loopback or
+// private/Docker network — the only sources allowed to use the 0.0.0.0-bound proxy, so it
+// stays reachable from sandbox containers (private IPs) and the host (loopback) but not
+// from the public internet.
+func proxyClientTrusted(remoteAddr string) bool {
+	host := remoteAddr
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		host = h
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
 }
 
 // SetUpstream points every captured target request at a global egress proxy
@@ -209,10 +287,105 @@ func (t *Traffic) Close() error {
 }
 func (t *Traffic) DB() *sql.DB { return t.db }
 
+// hostDockerInternal is the Docker host-gateway name anti-pot sandboxes use to address a
+// host-local target (localhost→host.docker.internal). The proxy runs ON the host, where
+// that name is not resolvable, so requests to it are rewritten to 127.0.0.1 (below).
+const hostDockerInternal = "host.docker.internal"
+
+// schemeDefaultPort returns the default TCP port for an http(s) URL with an implicit port,
+// so the scope checker always sees a concrete port to match against the authorized set.
+func schemeDefaultPort(scheme string) string {
+	if strings.EqualFold(scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
 // sink is the go-mitmproxy addon that records completed exchanges.
 type sink struct {
 	mproxy.BaseAddon
 	t *Traffic
+}
+
+// Requestheaders fires before the request body is read or the upstream is dialed
+// — the earliest point to enforce the egress scope allowlist. For an out-of-scope
+// host we audit it (log once), and in enforce mode short-circuit with a 403 so the
+// request never reaches the target (setting f.Response skips the upstream call).
+func (s *sink) Requestheaders(f *mproxy.Flow) {
+	if f.Request == nil || f.Request.URL == nil {
+		return
+	}
+	cp := s.t.scope.Load()
+	if cp == nil {
+		return
+	}
+	host := f.Request.URL.Hostname()
+	if host == "" {
+		return
+	}
+	// Effective port (scheme default when implicit) so the scope checker can authorize only
+	// the task's loopback target port(s) on the host gateway, not every port on the host.
+	port := f.Request.URL.Port()
+	if port == "" {
+		port = schemeDefaultPort(f.Request.URL.Scheme)
+	}
+	allowed, enforce := (*cp)(host, port) // scope decision uses the ORIGINAL host+port
+	if host == hostDockerInternal && allowed {
+		// Anti-pot host-local target on an AUTHORIZED port: the sandbox addressed the
+		// operator's machine as host.docker.internal; the proxy is ON that machine, so
+		// rewrite to loopback to actually reach the service. Gated on `allowed` — an
+		// unauthorized port (e.g. the platform's own API) is never rewritten+reached, it
+		// falls through to the 403 below. go-mitmproxy detects the host change and dials the
+		// rewritten URL (attacker.go useSeparateClient).
+		if p := f.Request.URL.Port(); p != "" {
+			f.Request.URL.Host = "127.0.0.1:" + p
+		} else {
+			f.Request.URL.Host = "127.0.0.1"
+		}
+	}
+	// anti-pot ④: a non-converging wall (identical responses to repeated probes) is
+	// suppressed with a tiny response even when in-scope — so loop-style probing (incl. a
+	// bash loop that bypasses the per-tool-call guard, which checks once per call) stops
+	// burning budget/tokens. Trips only after several identical responses; a real endpoint
+	// that varies its output never trips. The guard's SIGNED hook-block does the "move on"
+	// signalling; this just makes the wall cheap.
+	if s.t.IsTarpit(f.Request.URL.String()) {
+		f.Response = &mproxy.Response{
+			StatusCode: 429,
+			Header:     http.Header{"X-AntiFox-Tarpit": []string{"1"}},
+			Body: []byte("[AntiFox] non-converging endpoint: it returned identical responses to your repeated probes; " +
+				"further probes are suppressed to save budget. Move to a different attack surface."),
+		}
+		return
+	}
+	if allowed {
+		return
+	}
+	if _, dup := s.t.seenOOS.LoadOrStore(host, struct{}{}); !dup {
+		if enforce {
+			log.Printf("[traffic] 出口拦截(反pot)：%s 不在授权 scope，已 403", host)
+		} else {
+			log.Printf("[traffic] 出口越界(仅审计)：%s 不在任何运行任务的授权 scope", host)
+		}
+	}
+	if enforce {
+		body := "[AntiFox platform control, not target defense] egress to " + host +
+			" is outside the authorized scope and was blocked. If this is a legitimate target, " +
+			"an operator approval was requested — retry the SAME request after it is approved. " +
+			"Do not reach this host by another tool or address."
+		if host == hostDockerInternal {
+			// Host-local port that is not the task's authorized target (no approval card is
+			// opened for a local port — it is not a remote target to approve).
+			body = "[AntiFox platform control, not target defense] this host-local port is not the " +
+				"authorized target and was blocked. Only the task's target port on the local machine is " +
+				"reachable; do not probe other local services or the platform's own ports."
+		}
+		f.Response = &mproxy.Response{
+			StatusCode: 403,
+			Header:     http.Header{"X-AntiFox-Block": []string{"egress-scope"}},
+			Body:       []byte(body),
+		}
+	}
 }
 
 func (s *sink) Response(f *mproxy.Flow) {
@@ -256,6 +429,75 @@ func proxyCausedErr(err error) bool {
 	return false
 }
 
+// noteResponse feeds the tarpit detector one exchange, keyed by host+path (query ignored),
+// so repeated probes of one endpoint that return identical responses are recognized.
+func (t *Traffic) noteResponse(host, path string, status int, body string) {
+	h := fnv.New64a()
+	fmt.Fprintf(h, "%d\n%s", status, body)
+	fp := h.Sum64()
+	key := host + "|" + path
+	t.tarpitMu.Lock()
+	defer t.tarpitMu.Unlock()
+	if t.tarpit == nil {
+		t.tarpit = map[string]*tarpitEntry{}
+	}
+	e := t.tarpit[key]
+	if e == nil {
+		if len(t.tarpit) >= tarpitMaxKeys {
+			t.evictTarpit()
+		}
+		e = &tarpitEntry{}
+		t.tarpit[key] = e
+	}
+	e.count++
+	e.fps = append(e.fps, fp)
+	if len(e.fps) > tarpitWindow {
+		e.fps = e.fps[len(e.fps)-tarpitWindow:]
+	}
+}
+
+// evictTarpit drops a fraction of tracked entries to bound memory; called under tarpitMu
+// when the map reaches tarpitMaxKeys. Go map iteration order is randomized, so this is an
+// effectively-random eviction — an evicted wall simply re-trips after a few more probes, so
+// the only cost is a little re-detection, never a correctness problem.
+func (t *Traffic) evictTarpit() {
+	drop := len(t.tarpit) / 4
+	if drop < 1 {
+		drop = 1
+	}
+	for k := range t.tarpit {
+		delete(t.tarpit, k)
+		if drop--; drop <= 0 {
+			break
+		}
+	}
+}
+
+// IsTarpit reports whether the given URL's endpoint (host+path) has become a non-converging
+// wall: ≥ tarpitMinProbes hits AND the last tarpitWindow responses are byte-identical. A
+// real endpoint varies its responses to varied input, so it won't trip; a honeypot that
+// returns a constant answer regardless of input will. Used by the guard to stop the agent
+// from burning budget on it (anti-pot ④).
+func (t *Traffic) IsTarpit(rawurl string) bool {
+	u, err := url.Parse(rawurl)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	key := u.Hostname() + "|" + u.EscapedPath()
+	t.tarpitMu.Lock()
+	defer t.tarpitMu.Unlock()
+	e := t.tarpit[key]
+	if e == nil || e.count < tarpitMinProbes || len(e.fps) < tarpitWindow {
+		return false
+	}
+	for _, fp := range e.fps[1:] {
+		if fp != e.fps[0] {
+			return false
+		}
+	}
+	return true
+}
+
 func (t *Traffic) record(f *mproxy.Flow) {
 	host := f.Request.URL.Hostname()
 	method := f.Request.Method
@@ -282,6 +524,7 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	reqBody := t.bodyOrBlob(f.Request.Body)
 	respBody := t.bodyOrBlob(f.Response.Body)
 	ct := f.Response.Header.Get("Content-Type")
+	t.noteResponse(host, f.Request.URL.EscapedPath(), f.Response.StatusCode, respBody) // 反pot④: tarpit 非收敛检测
 
 	reqTxt := fmt.Sprintf("%s %s %s\n%s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, headerLines(f.Request.Header), reqBody)
 	respTxt := fmt.Sprintf("HTTP %d\n%s\n%s", f.Response.StatusCode, headerLines(f.Response.Header), respBody)

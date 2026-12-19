@@ -1,18 +1,58 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"regexp"
+	"strconv"
 
 	"antifox/db"
 	"antifox/guard"
+	"antifox/intercept"
 )
 
 // chatGuard returns a guard wired with the manager's interceptor, used for chat
 // conversations. Called once per applyLLM so a new LLM config always gets a fresh guard.
 func (s *Server) chatGuard() *guard.Guard {
 	return guard.NewWithInterceptor(s.m.interceptor)
+}
+
+// approvePotDecision is the anti-pot HITL gate wired into the worker (see
+// Worker.SetPotApprover). report_suspected_pot calls it AFTER recording the intel:
+// it raises a human approval through the existing intercept/approval machinery and
+// blocks the calling worker until 继续挖 (allow) / 放弃 (deny) — other workers keep
+// running. Self-gating keeps it to one prompt per anti-pot task:
+//   - not anti-pot (or task gone)        → true, no block (pot only recorded)
+//   - already decided 继续挖 this task    → true, no block (后续 pot 只记录不再弹)
+//   - otherwise                           → block on HandleAsk; 继续挖→记住+true,
+//     放弃→暂停整任务+false.
+//
+// ctx is the worker's tool-call ctx (carries intercept.WithTaskContext so the inline
+// 审批卡 lands in the task transcript, and is cancelled if the task stops).
+func (s *Server) approvePotDecision(ctx context.Context, taskID int64, input json.RawMessage) bool {
+	id := strconv.FormatInt(taskID, 10)
+	t, ok := s.m.Task(id)
+	if !ok || !t.AntiPot || s.m.interceptor == nil {
+		return true
+	}
+	// Atomically claim the single per-task approval slot: only the first concurrent pot
+	// raises a card; others (and all pots after a 继续挖 decision) record intel + continue.
+	if !s.engine.claimPotAsk(id) {
+		return true
+	}
+	dec := intercept.Decision{
+		Action:         "ask",
+		Message:        "疑似蜜罐/诱饵：请裁决「继续挖 / 放弃」",
+		TimeoutEnabled: false, // 等人裁决(用户选"由人判断")；可后续接任务级超时兜底
+	}
+	cont := s.m.interceptor.HandleAsk(ctx, intercept.ConvIDFromContext(ctx), dec, "report_suspected_pot", input)
+	s.engine.finishPotAsk(id, cont) // 释放在途标记；继续挖→记住任务级决策
+	if !cont {
+		s.engine.Pause(id) // 放弃 = 暂停整个任务
+	}
+	return cont
 }
 
 // --- intercept rule CRUD ---
@@ -220,6 +260,16 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 	if req.Decision != "allowed" && req.Decision != "denied" {
 		writeErr(w, 400, "decision 必须是 allowed 或 denied")
 		return
+	}
+	// 反pot 出口审批（egress_target）不走 HandleAsk 的阻塞通道（代理不能阻塞），
+	// 批准后需把 host 加进该任务的放行集，agent 重试即通过。读 pending 再 Decide。
+	if p, err := s.m.pg.GetInterceptPending(id); err == nil && p != nil &&
+		p.ToolName == "egress_target" && req.Decision == "allowed" && p.TaskID != nil {
+		var in struct {
+			Host string `json:"host"`
+		}
+		_ = json.Unmarshal(p.ToolInput, &in)
+		s.m.approveEgress(*p.TaskID, in.Host)
 	}
 	if err := s.m.interceptor.Decide(id, req.Decision == "allowed"); err != nil {
 		writeErr(w, 500, err.Error())

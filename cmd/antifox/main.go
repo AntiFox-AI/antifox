@@ -59,7 +59,7 @@ func run() int {
 	var (
 		addr    = flag.String("addr", ":8787", "HTTP listen address")
 		dataDir = flag.String("data", filepath.Join(config.BaseDir(), "data"), "data directory for SQLite stores (default: data/ next to the executable)")
-		proxy   = flag.String("proxy", "127.0.0.1:8788", "traffic recording proxy address (empty to disable)")
+		proxy   = flag.String("proxy", "0.0.0.0:8788", "traffic recording proxy address — binds all interfaces so anti-pot Docker sandboxes reach it via host.docker.internal; protected by a per-process Basic credential (empty to disable)")
 	)
 	flag.Parse()
 

@@ -8,12 +8,12 @@ import (
 	"sync"
 	"time"
 
+	"antifox/db"
 	"antifox/engine/agentcore"
 	"antifox/engine/llm"
 	"antifox/engine/permission"
 	actool "antifox/engine/tool"
 	"antifox/engine/transcript"
-	"antifox/db"
 )
 
 // Planner is the event-driven LLM planner (docs §4.3): each time the asset or
@@ -173,9 +173,17 @@ const plannerDefaultTmpl = `你是一个授权渗透测试系统的"规划者"�
 
 宁可不生成，也不要重复或硬凑。简洁、克制、高效。`
 
-func plannerSystem(goal, workDir string) string {
+func plannerSystem(goal, workDir string, antipot bool) string {
+	if antipot {
+		goal = sandboxLocalTargetRewrite(goal) // 本机目标→host.docker.internal，沙箱内可达
+	}
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, Now: time.Now().Format("2006-01-02 15:04:05 MST")})
-	return body + artifactSpec(workDir)
+	s := body + artifactSpec(workDir)
+	s += authorityContainmentBlock() // 控制来源铁律：基座、常开(不只反pot)
+	if antipot {
+		s += deceptionAwareBlock // 反pot 任务叠加反欺骗指引（认知层）
+	}
+	return s
 }
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution
@@ -215,7 +223,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if p.projectDocs != nil {
 		project = p.projectDocs(taskID)
 	}
-	system, boundary := deferredSystem(plannerSystem(goal, p.workDir)+project+situational, def)
+	system, boundary := deferredSystem(plannerSystem(goal, p.workDir, antiPotFrom(ctx))+project+situational, def)
 	// planner 无自身墙钟预算;有 deadline 时把 MaxDuration 夹逼到剩余,让在跑的规划轮在
 	// 任务到点时进收尾(因超时→任务超时词,因步数→per-run 词)。
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, 0)
@@ -241,10 +249,12 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		BraveSearchAPIKey:  p.webSearch.BraveKey,
 		TavilySearchAPIKey: p.webSearch.TavilyKey,
 		WebSearchProxy:     p.webSearch.Proxy,
-		BashEnv:           proxyEnv(p.proxyAddr, p.proxyCACert), // Bash 子命令默认走代理+信任 CA
-		MaxTurns:          p.maxTurns,                           // 0 = unlimited (configurable in agent management)
-		MaxDuration:       maxDur,                               // 0=不限;有 deadline 时=距 deadline 剩余
-		Compaction:        compactionConfig(p.window),
+		BashEnv:            proxyEnv(p.proxyAddr, p.proxyCACert), // Bash 子命令默认走代理+信任 CA
+		ControlSecret:      controlSecret,                        // 授权容纳(基座,常开)
+		UntrustedOutput:    untrustedOutputTool,
+		MaxTurns:           p.maxTurns, // 0 = unlimited (configurable in agent management)
+		MaxDuration:        maxDur,     // 0=不限;有 deadline 时=距 deadline 剩余
+		Compaction:         compactionConfig(p.window),
 		// 跨唤醒共享的规划待办：让串行链在多轮之间保留（session 是新的，store 不是）。
 		Todos: p.todoFor(ts.ID()),
 		// 命中【本轮】步数预算→ SDK 跑收尾:把本轮已想清楚的结论落地(该派的 add_intent、

@@ -6,8 +6,10 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
+	"antifox/agent"
 	"antifox/engine/mcp"
 	actool "antifox/engine/tool"
 	"antifox/db"
@@ -38,6 +40,46 @@ func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 	default:
 		return nil, fmt.Errorf("未知传输方式 %q", m.Transport)
 	}
+}
+
+// settingAntiPotMCPImage names the admin-configured MCP runtime image used to run stdio
+// MCP servers INSIDE an anti-pot task's sandbox (joined to its egress-locked gateway
+// netns). Empty (default) = containment off = MCP runs on the host as before (zero
+// regression). The image must preinstall the MCP server(s): the egress-locked netns has
+// no npm/pip to fetch them. The task/LLM cannot set this — operator only.
+const settingAntiPotMCPImage = "antipot_mcp_image"
+
+// connectMCPSandboxed launches a stdio MCP server as a one-shot container joined to the
+// task's gateway netns (egress L3-locked like the worker), via sb.MCPDockerArgs. Stdio is
+// piped by `docker run -i`. Host-oriented proxy args are stripped (the container reaches
+// the MITM proxy via HTTP(S)_PROXY env instead).
+func connectMCPSandboxed(ctx context.Context, m *db.MCPServer, sb *DockerSandbox, image string) (mcpClient, error) {
+	if m.Command == "" {
+		return nil, fmt.Errorf("stdio MCP %q 缺少命令", m.Name)
+	}
+	args := stripProxyArgs(jsonStrSlice(m.Args))
+	dockerArgs := sb.MCPDockerArgs(image, m.Command, args, jsonStrMap(m.Env))
+	return mcp.NewStdioClient(ctx, m.Name, "docker", nil, dockerArgs...)
+}
+
+// connectMCPForAgent connects an MCP for an agent run, routing a stdio MCP INTO the
+// task's anti-pot sandbox (egress-locked container) when the ctx carries one AND an MCP
+// runtime image is configured; otherwise it connects on the host (unchanged default, so
+// non-anti-pot runs and un-configured deployments behave exactly as before).
+func connectMCPForAgent(ctx context.Context, pg *db.DB, m *db.MCPServer) (mcpClient, error) {
+	if m.Transport == "stdio" && agent.AntiPotFrom(ctx) {
+		if sbIface, _, ok := agent.SandboxFrom(ctx); ok {
+			if ds, isDocker := sbIface.(*DockerSandbox); isDocker {
+				if img, found, _ := pg.GetSetting(settingAntiPotMCPImage); found {
+					if img = strings.TrimSpace(img); img != "" {
+						log.Printf("[mcp] %s 反pot 隔离启动（镜像 %s，入任务网关 netns）", m.Name, img)
+						return connectMCPSandboxed(ctx, m, ds, img)
+					}
+				}
+			}
+		}
+	}
+	return connectMCP(ctx, m)
 }
 
 // mcpTimeout returns a context deadline for MCP connect+discovery. Uses the

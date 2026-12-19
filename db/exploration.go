@@ -272,6 +272,53 @@ WHERE exploration_id=$1 AND kind=$2 ORDER BY id DESC LIMIT $3`, s.expID, kind, l
 	return scanNodes(rows)
 }
 
+// PotAlert is one identified honeypot / counter-exploitation decoy — anti-pot intel
+// recorded by report_suspected_pot. It lives as a fact node tagged with pot_signal
+// (distinct from findings, which are target vulns), surfaced to the human so they can
+// choose to 收手 (pull back) while the agent, by default, keeps testing the real surface.
+type PotAlert struct {
+	NodeID    int64     `json:"node_id"`
+	Signal    string    `json:"signal"`
+	Target    string    `json:"target"`
+	Evidence  string    `json:"evidence"`
+	Summary   string    `json:"summary"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// PotAlerts lists this exploration's suspected-honeypot intel (fact nodes carrying a
+// pot_signal), newest first. Empty for a normal task that never tripped a decoy.
+func (s *ExplorationStore) PotAlerts(limit int) ([]PotAlert, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.db.Query(`SELECT id, payload, created_at FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='fact' AND payload->>'pot_signal' IS NOT NULL
+ORDER BY id DESC LIMIT $2`, s.expID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []PotAlert{}
+	for rows.Next() {
+		var id int64
+		var payload json.RawMessage
+		var created time.Time
+		if err := rows.Scan(&id, &payload, &created); err != nil {
+			return nil, err
+		}
+		var p struct {
+			PotSignal string `json:"pot_signal"`
+			Target    string `json:"target"`
+			Evidence  string `json:"evidence"`
+			Summary   string `json:"summary"`
+		}
+		_ = json.Unmarshal(payload, &p)
+		out = append(out, PotAlert{NodeID: id, Signal: p.PotSignal, Target: p.Target,
+			Evidence: p.Evidence, Summary: p.Summary, CreatedAt: created})
+	}
+	return out, rows.Err()
+}
+
 // GetNode returns one node of this exploration by id (nil, nil if not found).
 func (s *ExplorationStore) GetNode(id int64) (*Node, error) {
 	n, err := scanNode(s.db.QueryRow(`SELECT `+nodeCols+` FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, id, s.expID))

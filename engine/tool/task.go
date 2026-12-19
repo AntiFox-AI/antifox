@@ -131,17 +131,36 @@ type SpawnSpec struct {
 	// Env holds extra "KEY=VALUE" entries layered onto the process environment for
 	// this command (see ToolContext.Env). Empty = inherit unchanged.
 	Env []string
+	// Sandbox, when set, runs this command inside an isolated environment instead of
+	// on the host (see ToolContext.Sandbox). nil = run on the host.
+	Sandbox Sandbox
 }
 
-// withEnv returns the current process environment extended with extra
-// "KEY=VALUE" entries, or nil when extra is empty (child inherits unchanged).
+// EnvFilter, when set by the host, sanitizes the INHERITED process environment
+// (os.Environ) before it is handed to a spawned command — e.g. to strip secrets
+// so agent-run subprocesses cannot read them. Explicitly layered Env entries
+// (proxy/CA vars, tool params) are appended AFTER filtering and are never stripped.
+var EnvFilter func([]string) []string
+
+// FilterBaseEnv applies EnvFilter to a base environment (or returns it unchanged
+// when no filter is configured). Exposed for callers that build cmd.Env directly.
+func FilterBaseEnv(env []string) []string {
+	if EnvFilter != nil {
+		return EnvFilter(env)
+	}
+	return env
+}
+
+// withEnv returns the process environment (sanitized via EnvFilter when set)
+// extended with extra "KEY=VALUE" entries. Returns nil only when there is no
+// filter and no extra, so the child then inherits the parent env unchanged.
 // os/exec dedups by key — case-insensitive on Windows, keeping the LAST
 // occurrence — so the appended entries override inherited ones on every OS.
 func withEnv(extra []string) []string {
-	if len(extra) == 0 {
+	if EnvFilter == nil && len(extra) == 0 {
 		return nil
 	}
-	return append(os.Environ(), extra...)
+	return append(FilterBaseEnv(os.Environ()), extra...)
 }
 
 // Manager owns the background tasks of one Session.
@@ -228,11 +247,7 @@ func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
 		kind = KindBash
 	}
 	shell, flags := shellCmd()
-	cmd := exec.CommandContext(m.rootCtx, shell, append(flags, spec.Command)...)
-	cmd.Dir = spec.WorkingDir
-	if env := withEnv(spec.Env); env != nil {
-		cmd.Env = env
-	}
+	cmd := execCmd(m.rootCtx, spec.Sandbox, shell, flags, spec.Command, spec.WorkingDir, spec.Env)
 	cmd.Stdout = f
 	cmd.Stderr = f
 	setDetached(cmd)

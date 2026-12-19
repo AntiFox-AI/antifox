@@ -65,6 +65,22 @@ type Engine struct {
 
 	plannerRound sync.Map // taskID -> int, planner round counter (for UI round separators)
 
+	// 反pot: per-task disposable Docker sandbox (taskID -> *DockerSandbox). Created on
+	// Run for anti-pot tasks, injected into worker.Execute via ctx, destroyed on
+	// terminal/rerun/delete ("跑完即销毁").
+	sandboxes sync.Map
+
+	// 反pot HITL: per-task "人工已裁决继续挖" flag (taskID string -> true). Set when the
+	// first suspected-honeypot approval is answered 继续挖, so later pots this task only
+	// record intel without re-prompting ("每任务首次弹一次"). Cleared on Rerun.
+	potDecided sync.Map
+	// potAsking (taskID string -> true) is the IN-FLIGHT claim: with N concurrent
+	// workers, several may识破 a pot in the same instant — before any is decided. Only
+	// the first to claim this slot raises the approval card; the others record intel and
+	// continue. Guarantees exactly one card per task even under concurrency. Released
+	// when the ask resolves; cleared on Rerun.
+	potAsking sync.Map
+
 	// 任务级超时(见 docs/任务级超时与收尾设计.md):
 	settling     sync.Map // taskID -> bool, 任务已进入收尾时序(停止派/领新意图)
 	deadline     sync.Map // taskID -> int64 unix, 绝对截止时刻(首次运行时盖章;0/缺省=不限)
@@ -110,6 +126,35 @@ func (e *Engine) Resume(t *Task) {
 	t.Notify()
 }
 
+// potDecidedContinue reports whether this task's first suspected-honeypot approval was
+// already answered 继续挖 — later pots then skip the HITL block (每任务只弹一次).
+func (e *Engine) potDecidedContinue(taskID string) bool {
+	v, _ := e.potDecided.Load(taskID)
+	b, _ := v.(bool)
+	return b
+}
+
+// claimPotAsk returns true only for the caller that should raise the HITL approval:
+// the first concurrent pot of a task whose approval isn't already decided-继续挖. Other
+// concurrent callers (and all callers after a 继续挖 decision) get false → record only,
+// no card, no block. Atomic via LoadOrStore so N workers racing yield exactly one card.
+func (e *Engine) claimPotAsk(taskID string) bool {
+	if e.potDecidedContinue(taskID) {
+		return false
+	}
+	_, loaded := e.potAsking.LoadOrStore(taskID, true)
+	return !loaded
+}
+
+// finishPotAsk releases the in-flight claim; on 继续挖 it also records the task-level
+// decision so every later pot skips the ask entirely.
+func (e *Engine) finishPotAsk(taskID string, cont bool) {
+	e.potAsking.Delete(taskID)
+	if cont {
+		e.potDecided.Store(taskID, true)
+	}
+}
+
 // Rerun continues a stopped/finished task (继续运行): the caller has already reset
 // the task to a non-terminal status + cleared its run clock (Manager.ReactivateTask).
 // Here we drop the stale deadline, ensure the planner/worker loops are alive, re-arm
@@ -117,7 +162,19 @@ func (e *Engine) Resume(t *Task) {
 func (e *Engine) Rerun(ctx context.Context, t *Task) {
 	e.deadline.Delete(t.ID)     // clear stale absolute deadline (re-stamped on next run)
 	e.coordStarted.Delete(t.ID) // allow the deadline coordinator to re-arm below
+	e.stamped.Delete(t.ID)      // 允许 stampFirstRun 下次重新盖章 first_run+deadline(否则续跑无超时、无限烧)
 	e.paused.Delete(t.ID)
+	// 清掉超时收尾标记：markSettling 设过它但从不清除，残留会让 planner/worker 循环在
+	// isSettling 守卫处永久跳过——重激活后 status 虽变 running 却永不干活(continue 继续运行的真 bug)。
+	e.settling.Delete(t.ID)
+	e.potDecided.Delete(t.ID) // 续跑可重新触发 pot 审批(清掉"已裁决继续"标记)
+	e.potAsking.Delete(t.ID)  // 清掉可能残留的在途审批标记
+	// 反pot: 续跑时重建一次性沙箱(Run 对已 started 的任务会跳过 ensureSandbox，故这里直接建)。
+	e.reapSandbox(t.ID)
+	if err := e.ensureSandbox(ctx, t); err != nil {
+		e.failAntiPotSandbox(t, err)
+		return
+	}
 	e.Run(ctx, t)                      // start loops if not yet running this session; else nudge
 	e.startDeadlineCoordinator(ctx, t) // re-arm timeout timer (dedup-safe via coordStarted)
 	t.Notify()
@@ -369,8 +426,21 @@ func (e *Engine) Mode() string {
 // but no-op until an LLM is configured (so a task created while idle picks up
 // automatically once LLM is set from the UI).
 func (e *Engine) Run(ctx context.Context, t *Task) {
+	// 终态任务无事可做：绝不为 done/timeout/failed 的任务起循环或(反pot)拉沙箱。
+	// 开机会 Run 恢复"活跃任务"——若它恰是终态反pot 任务，不设此卫则每次重启都泄漏
+	// 一个永不使用的 Kali 沙箱+网关容器。续跑(Rerun)在调 Run 前已把状态重置为非终态，不受影响。
+	if isTerminalStatus(t.Status) {
+		return
+	}
 	if _, loaded := e.started.LoadOrStore(t.ID, true); loaded {
 		t.Notify() // already running — just nudge a planning round
+		return
+	}
+	// 反pot 任务:先把一次性 Docker 沙箱拉起来(worker 命令将在其中执行、出口锁死授权目标)。
+	// 失败则标记任务失败并放行重试——反pot 任务绝不在宿主机裸跑(那会丧失防反制意义)。
+	if err := e.ensureSandbox(ctx, t); err != nil {
+		e.started.Delete(t.ID)
+		e.failAntiPotSandbox(t, err)
 		return
 	}
 	e.touch(t.ID)
@@ -421,6 +491,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			e.touch(t.ID)
 			emit := func(r db.Activity) { e.emitActivity(t, r) }
 			ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
+			ectx = agent.WithAntiPot(ectx, t.AntiPot)                 // 反pot: planner 注入反欺骗提示词
 			log.Printf("[planner] task %s 规划中…", t.ID)
 			// round marker: each Plan() is one planner round; emit a boundary so the
 			// UI can separate rounds in the transcript (kind='round').
@@ -446,6 +517,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				// 下一轮 worker 循环撞终态门就不再领新意图;被取消的这批走下方"任务已完成"分支
 				// 归为 stopped(而非 blocked)。
 				e.cancelExec(t.ID)
+				e.reapSandbox(t.ID) // 反pot: 跑完即销毁一次性沙箱
 			default:
 				log.Printf("[planner] task %s 规划完成", t.ID)
 			}
@@ -510,6 +582,10 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 			emit(a)
 		}
 		workCtx = intercept.WithTaskContext(workCtx, t.ID, fmt.Sprintf("%s · #%d", name, iid), taskEmit)
+		if sb := e.sandboxFor(t.ID); sb != nil { // 反pot: 命令执行路由进一次性沙箱
+			workCtx = agent.WithSandbox(workCtx, sb, sb.WorkDir())
+		}
+		workCtx = agent.WithAntiPot(workCtx, t.AntiPot) // 反pot: worker 注入反欺骗提示词
 		hooks := steerHooks{inner: t.Guard.Hooks(), drain: func() (string, bool) { return e.drainSteer(iid) }}
 		wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 		e.incInflight(t.ID) // 计入在跑,供收尾时序 drain 等待
