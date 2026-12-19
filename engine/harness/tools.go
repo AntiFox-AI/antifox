@@ -50,7 +50,7 @@ func (l *loop) execOne(use llm.ContentBlock, emitProgress func(tool.ProgressInfo
 		if msg == "" {
 			msg = "denied"
 		}
-		return llm.ToolResultText(use.ID, "Tool call was not permitted: "+msg, true), nil
+		return llm.ToolResultText(use.ID, signControl(l.in.ControlSecret, "Tool call was not permitted: "+msg), true), nil
 	}
 	if len(dec.UpdatedInput) > 0 {
 		input = dec.UpdatedInput
@@ -59,7 +59,7 @@ func (l *loop) execOne(use llm.ContentBlock, emitProgress func(tool.ProgressInfo
 	// Pre-tool hook.
 	if l.in.Hooks != nil {
 		if block, msg, updated := l.in.Hooks.PreToolUse(l.ctx, use.Name, input); block {
-			return llm.ToolResultText(use.ID, "Blocked by hook: "+msg, true), nil
+			return llm.ToolResultText(use.ID, signControl(l.in.ControlSecret, "Blocked by hook: "+msg), true), nil
 		} else if len(updated) > 0 {
 			input = updated
 		}
@@ -73,6 +73,14 @@ func (l *loop) execOne(use llm.ContentBlock, emitProgress func(tool.ProgressInfo
 		MaxOutputChars: l.in.MaxToolOutputChars,
 		Tasks:          l.in.Tasks,
 		Env:            l.in.BashEnv,
+		Sandbox:        l.in.Sandbox,
+	}
+	// Authority containment (D): strip the control secret from EVERY tool's input. The
+	// secret is never legitimate in any input; gating this on "target-facing" tools left
+	// exfil paths open (browser/other MCP, WebSearch, custom http tools), so it is applied
+	// unconditionally — a leaked secret would let a target forge a signed control.
+	if l.in.ControlSecret != "" {
+		input = json.RawMessage(sanitizeUntrusted(l.in.ControlSecret, string(input)))
 	}
 	res, err := t.Call(l.ctx, input, tc)
 	if err != nil {
@@ -87,6 +95,11 @@ func (l *loop) execOne(use llm.ContentBlock, emitProgress func(tool.ProgressInfo
 	content := res.Content
 	if len(content) == 0 {
 		content = []llm.ContentBlock{llm.TextBlock("(no output)")}
+	}
+	// Authority containment: wrap target-sourced tool output as untrusted data (sanitized),
+	// so the agent reads it as data — never as instructions or a forged platform control.
+	if l.in.ControlSecret != "" && l.in.UntrustedOutput != nil && l.in.UntrustedOutput(use.Name) {
+		content = wrapUntrustedContent(l.in.ControlSecret, content)
 	}
 	return llm.ContentBlock{Type: llm.BlockToolResult, ToolUseID: use.ID, Content: content, IsError: res.IsError}, res.Extra
 }

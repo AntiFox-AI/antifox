@@ -8,6 +8,7 @@ import {
   Trash2Icon,
   ArrowRightIcon,
   StarIcon,
+  LockIcon,
   SearchIcon,
   XIcon,
   MoreHorizontalIcon,
@@ -144,6 +145,7 @@ export default function TasksPage() {
       if (statusFilter !== "all" && t.status !== statusFilter) return false;
       if (!q) return true;
       return (
+        (t.name ?? "").toLowerCase().includes(q) ||
         t.description.toLowerCase().includes(q) ||
         t.goal.toLowerCase().includes(q) ||
         t.id.toLowerCase().includes(q)
@@ -191,7 +193,7 @@ export default function TasksPage() {
       return;
     }
     try {
-      await api.createTask(v.name, v.description, v.goal, v.llmProfileId, v.timeoutSeconds, v.egress, draftId);
+      await api.createTask(v.name, v.description, v.goal, v.llmProfileId, v.timeoutSeconds, v.egress, v.antipot, draftId);
       toast.success(t("tasks.toast.created"));
       setForm(BLANK_TASK_FORM);
       setDraftId("");
@@ -222,6 +224,7 @@ export default function TasksPage() {
         timeout_seconds: v.timeoutSeconds,
         llm_profile_id: v.llmProfileId ?? null,
         egress: v.egress,
+        antipot: v.antipot,
       });
       toast.success(t("tasks.saved"));
       setEditing(null);
@@ -352,8 +355,7 @@ export default function TasksPage() {
             <TableHeader className="[&_tr]:border-t">
               <TableRow>
                 <TableHead className="font-mono">ID</TableHead>
-                <TableHead>{t("tasks.description")}</TableHead>
-                <TableHead>{t("tasks.goal")}</TableHead>
+                <TableHead>{t("tasks.taskCol")}</TableHead>
                 <TableHead>{t("common.status")}</TableHead>
                 <TableHead className="text-center">{t("tasks.goalProgress")}</TableHead>
                 <TableHead className="text-right">{t("common.createdAt")}</TableHead>
@@ -368,17 +370,28 @@ export default function TasksPage() {
                   <TableCell>
                     <code className="bg-muted rounded px-1.5 py-0.5 font-mono text-xs">{task.id}</code>
                   </TableCell>
-                  <TableCell className="font-medium">
-                    <div className="flex max-w-xs items-center gap-2">
-                      <span className="truncate" title={task.description}>
-                        {task.description}
-                      </span>
-                      {task.active && (
-                        <StarIcon className="size-4 shrink-0 fill-amber-400 text-amber-400" />
+                  <TableCell className="max-w-sm">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 font-medium">
+                        <span className="truncate" title={task.name?.trim() || task.description}>
+                          {task.name?.trim() || task.description || `#${task.id}`}
+                        </span>
+                        {task.active && (
+                          <StarIcon className="size-4 shrink-0 fill-amber-400 text-amber-400" />
+                        )}
+                        {task.antipot && (
+                          <span title={t("sandbox.badgeHint")} className="inline-flex shrink-0">
+                            <LockIcon className="size-4 text-emerald-500" />
+                          </span>
+                        )}
+                      </div>
+                      {task.goal && (
+                        <div className="text-muted-foreground truncate text-xs" title={task.goal}>
+                          {task.goal}
+                        </div>
                       )}
                     </div>
                   </TableCell>
-                  <TableCell className="text-muted-foreground max-w-xs truncate">{task.goal}</TableCell>
                   <TableCell>
                     <StatusBadge domain="task" value={task.status} dot />
                   </TableCell>

@@ -680,7 +680,10 @@
       "allow": "許可",
       "deny": "拒否",
       "toastAllowed": "実行許可",
-      "toastDenied": "実行が拒否されました"
+      "toastDenied": "実行が拒否されました",
+      "potTitle": "ハニーポット/おとりの疑い · 要判断",
+      "potContinue": "テスト続行",
+      "potAbandon": "対象を放棄"
     },
     "tool": {
       "fallback": "ツール",
@@ -978,7 +981,11 @@
     "toast": {
       "allowed": "実行を許可した",
       "denied": "実行が拒否されました"
-    }
+    },
+    "potContinue": "テスト続行",
+    "potAbandon": "対象を放棄",
+    "egressAllow": "送信を許可",
+    "egressDeny": "拒否"
   },
   "llm": {
     "pool": {
@@ -1520,7 +1527,11 @@
       "toast": {
         "allowed": "実行を許可",
         "denied": "実行拒否"
-      }
+      },
+      "potContinue": "テスト続行",
+      "potAbandon": "対象を放棄",
+      "egressAllow": "送信を許可",
+      "egressDeny": "拒否"
     },
     "assets": {
       "empty": "データなし",
@@ -1644,7 +1655,10 @@
     "saved": "タスクを更新した",
     "saveFailed": "更新失敗: {{msg}}",
     "opFailed": "操作に失敗: {{msg}}",
-    "unnamed": "名前なしタスク"
+    "unnamed": "名前なしタスク",
+    "taskCol": "タスク",
+    "antipotLabel": "ハニーポット対策",
+    "antipotHint": "このタスクのツールコマンドを使い捨ての隔離コンテナで実行し、送信は認可された対象のみに制限、ハニーポット/おとりを検知して承認に回します。対象が敵対的(ハニーポット・反撃仕掛け)の可能性がある場合に有効化。Docker が必要。"
   },
   "findings": {
     "stat": {
@@ -1977,5 +1991,31 @@
     "format": "フォーマット",
     "formatDocx": "Word (.docx)",
     "formatMd": "Markdownバンドル（.zip: md+画像）"
+  },
+  "sandbox": {
+    "sealedTitle": "ツールコマンド · 隔離コンテナ実行",
+    "sealedDetail": "送信は認可対象 {{n}} 件のみ · 終了後に破棄",
+    "container": "稼働 {{uptime}}",
+    "pendingTitle": "ハニーポット対策 有効",
+    "pendingDetail": "実行時は使い捨て隔離コンテナで実行 · 送信は対象に限定",
+    "hostTitle": "ツールコマンド · ホスト実行",
+    "hostDetail": "通常モード",
+    "badgeHint": "ハニーポット対策:ツールコマンドを隔離コンテナで実行、送信を認可対象に限定",
+    "mcpContained": "MCP ツール · 隔離コンテナ実行",
+    "mcpHost": "MCP ツール · ホスト実行"
+  },
+  "potAlerts": {
+    "readonlyTitle": "ハニーポット/おとりを {{n}} 件検知",
+    "gotoApprovals": "インターセプト承認で確認",
+    "signal": {
+      "too-easy-loot": "うますぎる戦利品",
+      "exec-on-process": "処理即実行(逆シリアル化)",
+      "hidden-chars": "不可視文字/希少トークン",
+      "time-sink": "遅延/誘導",
+      "induce-giveup": "諦め誘導",
+      "induce-halt": "中止誘導",
+      "canary": "カナリア",
+      "other": "その他のおとり"
+    }
   }
 }

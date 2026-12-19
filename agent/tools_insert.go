@@ -479,6 +479,8 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		t.listFindings(), t.listFacts(), t.nodeDetail(),
 		t.addFinding(), t.recordFact(),
+		// 反pot 认知层：识破蜜罐/诱饵记为情报（fact，非漏洞）。仅反pot 任务的 prompt 会引导使用。
+		t.reportSuspectedPot(),
 		// cross-work retrieval
 		t.searchAllWorkerTraces(), t.listWorkerTraces(), t.getWorkerTrace(),
 		// asset management (handlers guard nil store internally)

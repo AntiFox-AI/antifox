@@ -27,6 +27,7 @@ export interface Task {
   llm_profile_id?: number; // LLM profile used; absent = default profile
   timeout_seconds?: number; // 任务级超时(秒); 0/absent = 不限时 (edit prefill)
   egress?: string; // 出口代理: ''=跟随全局 | 'direct'=直连 | 'proxy'=走全局代理
+  antipot?: boolean; // 蜜罐对抗: worker 命令跑一次性隔离容器(出口锁死), 防目标反制
 }
 
 // ---- Asset graph (global, shared across tasks) ----
@@ -827,6 +828,30 @@ export interface KnowledgeDoc {
   chunks: number;
   created_at: string;
   updated_at: string;
+}
+
+// SandboxStatus powers the "where is the worker executing" indicator.
+export interface SandboxStatus {
+  antipot: boolean; // task runs in anti-pot mode
+  active: boolean; // a disposable sandbox container is currently up
+  sealed: boolean; // L3 egress firewall active
+  image: string; // sandbox image
+  container: string; // sandbox container name
+  target_count: number; // authorized egress target count
+  started_unix: number; // sandbox start time (unix; 0 if none)
+  mcp_contained: boolean; // anti-pot MCP runs in an isolated container (netns-locked, mem-capped)
+  mcp_image: string; // isolated MCP runtime image ("" = not configured = MCP runs on host)
+}
+
+// PotAlert is one identified honeypot/counter-exploitation decoy (report_suspected_pot).
+// Intel, not a vuln — surfaced in the 反制告警 panel so the human can choose to 收手.
+export interface PotAlert {
+  node_id: number;
+  signal: string; // too-easy-loot | exec-on-process | hidden-chars | time-sink | induce-giveup | induce-halt | canary | other
+  target: string;
+  evidence: string;
+  summary: string;
+  created_at: string;
 }
 
 export interface KnowledgeHit {

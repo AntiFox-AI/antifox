@@ -17,6 +17,8 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { cn } from "@/lib/utils";
+import { SandboxStatusBar } from "@/components/sandbox-status-bar";
+import { PotAlertsPanel } from "@/components/pot-alerts-panel";
 import { Transcript } from "@/components/transcript";
 import { TodoPopover } from "@/components/todo-popover";
 import { Button } from "@/components/ui/button";
@@ -654,6 +656,11 @@ export function SessionsTab({ taskId }: { taskId: string }) {
             {isMain && <span>{t("sessions.interactive")}</span>}
           </div>
         </div>
+        {/* Where the worker executes — isolated sandbox (anti-pot) vs host (normal). */}
+        <SandboxStatusBar taskId={taskId} className="mx-4 mt-2" />
+        {/* Anti-pot cognitive layer: honeypots/decoys the agents识破 (report_suspected_pot),
+            with a 收手 action — non-blocking (agent keeps testing by default). */}
+        <PotAlertsPanel taskId={taskId} className="mx-4 mt-2" />
         {/* Force Radix's internal viewport wrapper (display:table, sizes to content)
             to block so wide/unbreakable steps (long commands, code, URLs) can't blow
             out the width and defeat the truncation below — the transcript wraps to

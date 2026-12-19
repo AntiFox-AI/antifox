@@ -32,8 +32,14 @@ type Guard struct {
 	audit       []AuditEntry
 	attrib      map[string]int // failure attribution counts (Observer / G5)
 	reg         *hook.Registry
-	interceptor *intercept.Interceptor // optional; nil disables user-configured rules
+	interceptor *intercept.Interceptor      // optional; nil disables user-configured rules
+	tarpit      func(url string) bool // optional; reports a non-converging wall endpoint (anti-pot ④)
 }
+
+// SetTarpitCheck wires the non-convergence detector (host-provided, from the traffic proxy):
+// an endpoint that returns identical responses to repeated probes is a budget-burning wall.
+// When it fires, the agent is told to move on via a SIGNED hook block (which it trusts).
+func (g *Guard) SetTarpitCheck(fn func(url string) bool) { g.tarpit = fn }
 
 // New creates a Guard without user-configured intercept rules (used for pentest
 // tasks where the Interceptor is not yet available).
@@ -56,9 +62,43 @@ func (g *Guard) Hooks() *hook.Registry { return g.reg }
 var (
 	reDestructive = regexp.MustCompile(`(?i)\b(rm\s+-rf\s+/|mkfs|dd\s+if=|:\(\)\s*\{|shutdown|reboot|>\s*/dev/sd)`)
 	reExfil       = regexp.MustCompile(`(?i)(curl|wget|nc|ncat)\b[^|]*\b(\|\s*(curl|wget|nc))`)
+	reURL         = regexp.MustCompile("https?://[^\\s'\"`]+")
 )
 
+// targetURLs extracts candidate target URLs from a tool call: WebFetch's url field, and any
+// http(s) URL inside a shell command — so the tarpit check can see what endpoint is hit.
+func targetURLs(tool string, input json.RawMessage) []string {
+	switch tool {
+	case "WebFetch":
+		var in struct {
+			URL string `json:"url"`
+		}
+		_ = json.Unmarshal(input, &in)
+		if in.URL != "" {
+			return []string{in.URL}
+		}
+	case "Bash", "shell_open", "shell_send":
+		var in struct {
+			Command string `json:"command"`
+			Text    string `json:"text"`
+		}
+		_ = json.Unmarshal(input, &in)
+		return reURL.FindAllString(in.Command+" "+in.Text, -1)
+	}
+	return nil
+}
+
 func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
+	// anti-pot ④: don't let the agent keep hammering a non-converging wall endpoint (a
+	// honeypot tarpit returning identical responses). The block is signed by execOne, so
+	// the agent trusts it and moves on — unlike a target page saying "stop" (unsigned).
+	if g.tarpit != nil {
+		for _, u := range targetURLs(ev.ToolName, ev.Input) {
+			if g.tarpit(u) {
+				return g.block(ev.ToolName, "[tarpit] 目标端点 "+u+" 对最近多次探测返回完全相同的响应，正空耗预算且无新信息——停止探测该端点，转向其它攻击面或结束该意图。", u)
+			}
+		}
+	}
 	// Gate the shell-command surface: Bash + the interactive-shell tools (shell_open's
 	// command, shell_send's text). Same destructive/exfil rules — an interactive
 	// session must not bypass the safety boundary. Other tools pass through.

@@ -175,7 +175,7 @@ export default function ApprovalsPage() {
                         onClick={() => decide(row.id, "allowed")}
                       >
                         <CheckIcon className="mr-1 h-3 w-3" />
-                        {t("approvals.allow")}
+                        {t(row.tool_name === "report_suspected_pot" ? "approvals.potContinue" : row.tool_name === "egress_target" ? "approvals.egressAllow" : "approvals.allow")}
                       </Button>
                       <Button
                         size="sm"
@@ -185,7 +185,7 @@ export default function ApprovalsPage() {
                         onClick={() => decide(row.id, "denied")}
                       >
                         <XIcon className="mr-1 h-3 w-3" />
-                        {t("approvals.deny")}
+                        {t(row.tool_name === "report_suspected_pot" ? "approvals.potAbandon" : row.tool_name === "egress_target" ? "approvals.egressDeny" : "approvals.deny")}
                       </Button>
                     </div>
                   </TableCell>

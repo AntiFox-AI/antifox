@@ -154,6 +154,7 @@ function TaskDetailInner() {
         timeout_seconds: v.timeoutSeconds,
         llm_profile_id: v.llmProfileId ?? null,
         egress: v.egress,
+        antipot: v.antipot,
       });
       toast.success(tr("taskDetail.toast.saved"));
       setEditOpen(false);

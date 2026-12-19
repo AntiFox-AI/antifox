@@ -58,6 +58,9 @@ type Worker struct {
 	// trafficResolver, if set, resolves a finding's reproduction steps to real
 	// recorded traffic exchange ids at record time (host callback). nil = no linkage.
 	trafficResolver func(taskID int64, repro json.RawMessage) json.RawMessage
+	// potApprover, if set, gates a suspected-honeypot through the HITL approval flow
+	// (host callback). Threaded into each per-task ToolSet. nil = no approval gate.
+	potApprover func(ctx context.Context, taskID int64, input json.RawMessage) bool
 	// projectDocs, if set, returns a formatted 「项目资料」 block for a task (its
 	// uploaded authorization/scope/scoring docs) to inject into SYSTEM. "" = none.
 	projectDocs func(taskID int64) string
@@ -105,6 +108,12 @@ func (w *Worker) SetWebSearch(o WebSearchOpts) { w.webSearch = o }
 // SetTrafficResolver wires the record-time traffic linkage callback (host-provided).
 func (w *Worker) SetTrafficResolver(fn func(taskID int64, repro json.RawMessage) json.RawMessage) {
 	w.trafficResolver = fn
+}
+
+// SetPotApprover wires the anti-pot HITL approval callback (host-provided), threaded
+// into each per-task ToolSet so report_suspected_pot can block for a human decision.
+func (w *Worker) SetPotApprover(fn func(ctx context.Context, taskID int64, input json.RawMessage) bool) {
+	w.potApprover = fn
 }
 
 // proxyEnv builds the Bash-subprocess env that routes child-command HTTP through
@@ -181,9 +190,14 @@ func artifactSpec(workDir string) string {
 // artifacts under an i<intentID>/ subdir to avoid concurrent name collisions.
 const workerArtifactSubdir = "为避免与其他 work 撞名，把本次产物放到子目录 i<意图id>/ 下（如 i123/exploit.py）。"
 
-func workerSystem(proxyAddr, workDir string) string {
+func workerSystem(proxyAddr, workDir string, antipot bool) string {
 	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr})
-	return body + workerTrafficBlock(proxyAddr) + artifactSpec(workDir) + workerArtifactSubdir
+	s := body + workerTrafficBlock(proxyAddr) + artifactSpec(workDir) + workerArtifactSubdir
+	s += authorityContainmentBlock() // 控制来源铁律：基座、常开(不只反pot)
+	if antipot {
+		s += deceptionAwareBlock // 反pot 任务叠加反欺骗指引（认知层）
+	}
+	return s
 }
 
 // renderIntentTask formats the claimed intent for the worker's SYSTEM prompt: the
@@ -216,9 +230,21 @@ func renderWorkerGraphOverview(data map[string]any) string {
 // explored but persisted nothing isn't mistaken for done, and the engine can log
 // facts/assets/findings separately instead of lumping them under "facts").
 func (w *Worker) Execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger) (harness.TerminalReason, WriteCounts, error) {
+	// 反pot: a per-task disposable sandbox (+ its scratch working dir) may ride in ctx.
+	// When present, command execution routes into the sandbox and the agent's CWD is
+	// the scratch dir (bind-mounted into the container at the same absolute path).
+	effWorkDir := w.workDir
+	var sandbox actool.Sandbox
+	if sbx, ok := sandboxFrom(ctx); ok {
+		sandbox = sbx.SB
+		if sbx.WorkDir != "" {
+			effWorkDir = sbx.WorkDir
+		}
+	}
 	tsx := NewToolSet(ts, name)
 	tsx.SetTaskID(taskID)
 	tsx.SetTrafficResolver(w.trafficResolver)
+	tsx.SetPotApprover(w.potApprover)
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}
@@ -240,7 +266,7 @@ func (w *Worker) Execute(ctx context.Context, name string, taskID int64, as *db.
 	if w.projectDocs != nil {
 		project = w.projectDocs(taskID)
 	}
-	system, boundary := deferredSystem(workerSystem(w.proxyAddr, w.workDir)+project+overview+renderIntentTask(intent), def)
+	system, boundary := deferredSystem(workerSystem(w.proxyAddr, effWorkDir, antiPotFrom(ctx))+project+overview+renderIntentTask(intent), def)
 	// 任务级 deadline(经 ctx 注入)夹逼本 run 的墙钟预算 + 决定收尾词(见 taskclock.go)。
 	tc := taskClockFrom(ctx)
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, w.runTimeout)
@@ -270,8 +296,12 @@ func (w *Worker) Execute(ctx context.Context, name string, taskID int64, as *db.
 		WebSearchProxy:     w.webSearch.Proxy,
 		// Bash 子命令的 HTTP 默认走记录代理 + 信任其 CA（工具无需 -x/-k）。
 		BashEnv:    proxyEnv(w.proxyAddr, w.proxyCACert),
-		WorkingDir: w.workDir,
-		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)
+		WorkingDir: effWorkDir,
+		Sandbox:    sandbox, // 反pot: route command execution into the disposable sandbox (nil = host)
+		// 授权容纳(基座,常开):给真平台控制盖签名、把目标来源工具输出包成不可信数据。
+		ControlSecret:   controlSecret,
+		UntrustedOutput: untrustedOutputTool,
+		MaxTurns:        w.maxTurns, // 0 = unlimited (configurable in agent management)
 		// 墙钟预算,轮边界判,不打断半路;0 = 不限。有任务级 deadline 时夹逼到 min(自身预算,
 		// 距 deadline 剩余),让本 run 在任务到点时自然进收尾(见 taskclock.go)。
 		MaxDuration: maxDur,
@@ -281,7 +311,7 @@ func (w *Worker) Execute(ctx context.Context, name string, taskID int64, as *db.
 		Settlement: settle,
 		// large tool output spills to cmd-output/ with a head + pointer (SDK tool.Capture);
 		// full output preserved on disk. 截断上限用 SDK 默认(30000 字符)。
-		ToolOutputDir: filepath.Join(w.workDir, "cmd-output"),
+		ToolOutputDir: filepath.Join(effWorkDir, "cmd-output"),
 		Compaction:    compactionConfig(w.window), // long tool-heavy runs stay within the window
 		Todos:         actool.NewTodoStore(),      // 会话级临时待办（TodoWrite），纯规划用，退出即丢
 	}

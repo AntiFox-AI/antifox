@@ -274,6 +274,8 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';  -- �
 -- 任务出口代理选择：''=跟随全局(配了全局代理就走) | 'direct'=强制直连 | 'proxy'=走全局代理。
 -- 任务运行/激活时据此设 MITM 上游(隐藏源 IP)。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS egress TEXT NOT NULL DEFAULT '';
+-- 蜜罐对抗：开启后该任务的 worker 在一次性隔离沙箱内执行、出口锁定授权目标。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS antipot BOOLEAN NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS idx_tasks_alive  ON tasks(created_at DESC) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)          WHERE deleted_at IS NULL;
 DROP TRIGGER IF EXISTS trg_tasks_upd ON tasks;

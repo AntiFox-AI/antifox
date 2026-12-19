@@ -155,6 +155,10 @@ function InterceptCard({
     return m ? m[1] : step.summary;
   }, [step.summary]);
 
+  // Anti-pot HITL: report_suspected_pot approvals render a decision card (继续挖/放弃)
+  // with the decoy signal/evidence, instead of the generic tool-approval card.
+  const isPot = toolName === "report_suspected_pot";
+
   const [detail, setDetail] = React.useState<Record<string, unknown> | null>(null);
   const [decided, setDecided] = React.useState<"allowed" | "denied" | "timeout" | null>(null);
   const [deciding, setDeciding] = React.useState(false);
@@ -202,6 +206,17 @@ function InterceptCard({
     ? JSON.stringify(detail.input).slice(0, 200)
     : null;
 
+  const potInfo = React.useMemo(() => {
+    if (!isPot || !detail?.input || typeof detail.input !== "object") return null;
+    const i = detail.input as Record<string, unknown>;
+    return {
+      signal: String(i.signal ?? ""),
+      target: String(i.target ?? ""),
+      evidence: String(i.evidence ?? ""),
+      summary: String(i.summary ?? ""),
+    };
+  }, [isPot, detail]);
+
   return (
     <div className="my-2 rounded-lg border border-amber-400/50 bg-amber-50/40 dark:bg-amber-950/15 p-3 text-xs">
       <div className="flex items-start justify-between gap-3">
@@ -209,16 +224,35 @@ function InterceptCard({
           <ShieldAlertIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
           <div className="min-w-0 space-y-0.5">
             <div className="flex items-center gap-1.5 font-medium">
-              <span className="text-amber-700 dark:text-amber-400">{t("transcript.intercept.approvalRequest")}</span>
-              <code className="rounded bg-amber-100 dark:bg-amber-900/50 px-1 font-mono text-amber-800 dark:text-amber-300">
-                {toolName}
-              </code>
+              {isPot ? (
+                <span className="text-amber-700 dark:text-amber-400">{t("transcript.intercept.potTitle")}</span>
+              ) : (
+                <>
+                  <span className="text-amber-700 dark:text-amber-400">{t("transcript.intercept.approvalRequest")}</span>
+                  <code className="rounded bg-amber-100 dark:bg-amber-900/50 px-1 font-mono text-amber-800 dark:text-amber-300">
+                    {toolName}
+                  </code>
+                </>
+              )}
               {pendingId && (
                 <span className="text-muted-foreground">#{pendingId}</span>
               )}
             </div>
-            {inputStr && (
-              <p className="font-mono text-muted-foreground truncate">{inputStr}</p>
+            {isPot && potInfo ? (
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-1.5">
+                  <span className="rounded bg-amber-100 dark:bg-amber-900/50 px-1 py-px font-mono text-[10px] uppercase text-amber-800 dark:text-amber-300">
+                    {potInfo.signal}
+                  </span>
+                  <span className="truncate font-mono text-muted-foreground" title={potInfo.target}>{potInfo.target}</span>
+                </div>
+                {potInfo.summary && <p className="text-muted-foreground">{potInfo.summary}</p>}
+                {potInfo.evidence && (
+                  <p className="line-clamp-2 text-muted-foreground/80" title={potInfo.evidence}>{potInfo.evidence}</p>
+                )}
+              </div>
+            ) : (
+              inputStr && <p className="font-mono text-muted-foreground truncate">{inputStr}</p>
             )}
           </div>
         </div>
@@ -243,7 +277,7 @@ function InterceptCard({
               onClick={() => decide("allowed")}
             >
               <CheckIcon className="h-3 w-3" />
-              {t("transcript.intercept.allow")}
+              {isPot ? t("transcript.intercept.potContinue") : t("transcript.intercept.allow")}
             </Button>
             <Button
               size="sm"
@@ -253,7 +287,7 @@ function InterceptCard({
               onClick={() => decide("denied")}
             >
               <XIcon className="h-3 w-3" />
-              {t("transcript.intercept.deny")}
+              {isPot ? t("transcript.intercept.potAbandon") : t("transcript.intercept.deny")}
             </Button>
           </div>
         )}
