@@ -1,0 +1,30 @@
+name: dockerhub-mirror
+
+# 手动把已发布的 ghcr 镜像同步到 Docker Hub(imagetools 直接复制多架构 manifest,不重构建)。
+# 用于把既有版本镜像补推到 Docker Hub,或在 ghcr 较慢/受限的网络下提供备用拉取源。
+# 需仓库 Secrets: DOCKERHUB_USERNAME + DOCKERHUB_TOKEN。
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "版本 tag(如 v2.3.0)"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - name: Mirror ghcr → Docker Hub
+        run: |
+          [ -n "$DOCKERHUB_TOKEN" ] || { echo "未配置 DOCKERHUB_TOKEN secret"; exit 1; }
+          echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+          docker buildx imagetools create \
+            -t "$DOCKERHUB_USERNAME/antifox:${{ github.event.inputs.tag }}" \
+            -t "$DOCKERHUB_USERNAME/antifox:latest" \
+            "ghcr.io/${{ github.repository_owner }}/antifox:${{ github.event.inputs.tag }}"

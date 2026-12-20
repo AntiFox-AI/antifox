@@ -124,6 +124,11 @@ jobs:
     permissions:
       contents: read
       packages: write
+    env:
+      # 可选:配了 DOCKERHUB_USERNAME + DOCKERHUB_TOKEN(仓库 Secrets)才会同步到 Docker Hub
+      #(便于 ghcr 较慢/受限的网络拉取);未配则自动跳过,只发 ghcr。
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v4 # 取 Dockerfile 与 skills/
       - uses: actions/download-artifact@v4
@@ -157,3 +162,12 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      # 同步多架构镜像到 Docker Hub(仅在配了 DOCKERHUB_TOKEN 时;imagetools 直接复制 manifest,不重构建)
+      - name: Mirror to Docker Hub
+        if: ${{ env.DOCKERHUB_TOKEN != '' }}
+        run: |
+          echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+          docker buildx imagetools create \
+            -t "$DOCKERHUB_USERNAME/antifox:${GITHUB_REF_NAME}" \
+            -t "$DOCKERHUB_USERNAME/antifox:latest" \
+            "ghcr.io/${{ github.repository_owner }}/antifox:${GITHUB_REF_NAME}"

@@ -15,7 +15,8 @@ services:
     restart: unless-stopped
 
   antifox:
-    image: ghcr.io/antifox-ai/antifox:${ANTIFOX_TAG:-latest}
+    # 镜像源可配:默认 ghcr;若 ghcr 较慢/受限,可在 .env 设 ANTIFOX_IMAGE=antifoxai/antifox 改用 Docker Hub。
+    image: ${ANTIFOX_IMAGE:-ghcr.io/antifox-ai/antifox}:${ANTIFOX_TAG:-latest}
     depends_on:
       postgres:
         condition: service_healthy

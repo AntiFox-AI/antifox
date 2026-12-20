@@ -88,6 +88,10 @@ docker compose up -d          # 自动拉镜像 + PostgreSQL 并启动
 
 打开 **http://localhost:8787**，首次进入 `/setup` 设置管理员密码。
 
+> **镜像源**：默认在 ghcr。若 ghcr 拉取慢或在你的网络下受限，在 `.env` 里取消注释 `ANTIFOX_IMAGE=antifoxai/antifox` 改用 Docker Hub（或任意 registry 镜像）。
+>
+> **部署到服务器**：上面地址默认绑在本机。放到云主机 / VPS 时，自行开放 `8787` 端口（云安全组 + 主机防火墙），或在前面加一层反向代理（Nginx 等）转发到 `127.0.0.1:8787`。
+
 ### 方式二：下载预编译二进制
 
 到 [Releases](https://github.com/AntiFox-AI/antifox/releases/latest) 下载对应平台 zip（Linux amd64/arm64 · macOS amd64/arm64 · Windows amd64），解压后：

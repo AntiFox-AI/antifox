@@ -88,6 +88,10 @@ docker compose up -d          # pulls the image + PostgreSQL and starts
 
 Open **http://localhost:8787** — on first run, go to `/setup` to set the admin password.
 
+> **Image registry**: defaults to ghcr. If ghcr is slow or unreachable on your network, uncomment `ANTIFOX_IMAGE=antifoxai/antifox` in `.env` to pull from Docker Hub instead (or use any registry mirror).
+>
+> **Deploying on a server**: the address above binds to localhost. On a cloud host / VPS, open port `8787` (cloud security group + host firewall), or put a reverse proxy (Nginx, etc.) in front of `127.0.0.1:8787`.
+
 ### Option 2: Prebuilt binary
 
 Download the zip for your platform from [Releases](https://github.com/AntiFox-AI/antifox/releases/latest) (Linux amd64/arm64 · macOS amd64/arm64 · Windows amd64), then:
