@@ -29,19 +29,15 @@ Unlike most automated pentest tools that are "great at discovery, but stop at di
 
 In red-team engagements and authorized penetration tests, target environments increasingly carry honeypots, decoys, and traps built to derail automated agents. These rarely rely on a specific bug — they exploit an agent's built-in habit of acting on whatever it fetches and obeying whatever it reads: at the mild end they skew its judgment, lure it onto worthless fake attack surfaces, and burn its budget; at the worse end they push it into shutting itself down, or into being manipulated while it processes what the target returned — turning an assessment that should run cleanly into one that gets sidetracked or stalls. Honeypot countermeasures exist for exactly this: to keep the platform steady in trap-laden targets — not misled, not blocked, and not turned against itself — so it stays locked on the real attack surface. The defense has two layers.
 
+<div align="center">
+<img src="screenshots/antipot-flow-en.svg" alt="How honeypot countermeasures work: provenance isolation + isolation sandbox + cognitive layer; the target's reprisal can't reach the protected control plane" width="920" />
+</div>
+
 **Provenance isolation (always on, zero impact on normal testing).** Everything the target returns is treated as data and never reaches the agent's control plane (shutdown, authorized scope, task termination, finding verdicts). The platform's own control messages carry a per-process signature, and target content is sanitized before it enters the exploration graph — so a "platform-sounding" stop or out-of-scope order hidden in a page body is not believed, and the agent's plan cannot leak out over a request.
 
 **Honeypot sandbox (per task, off by default, requires Docker).** When enabled, that task's workers run inside a disposable isolated container: egress is locked through a gateway to the authorized target (any protocol to the target, everything else dropped), secret environment variables never enter the container, and MCP servers are confined there too. Even if the target really is a honeypot, its counter-code can neither reach the network nor touch the host.
 
-<div align="center">
-<img src="screenshots/antipot-sandbox.png" alt="Workers run in a disposable isolated container, egress locked to the authorized target, destroyed on completion" width="820" />
-</div>
-
 On top of these sits a cognitive layer: the agent reasons about whether something is a decoy before acting on it, and on spotting one it does not retreat — it records intel and keeps testing the real attack surface; a confirmed honeypot goes to human approval, where a person decides whether to press on or pull back. Whether to enable honeypot countermeasures is left to human judgment — with it off, the main path pulls in no extra dependencies and keeps only the always-on provenance-isolation baseline.
-
-<div align="center">
-<img src="screenshots/antipot-toggle.png" alt="Enable honeypot countermeasures per task when creating it" width="680" />
-</div>
 
 ## Evidence-Driven Delivery (v2.0)
 

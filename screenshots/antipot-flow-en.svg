@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="860" viewBox="0 0 1500 860" font-family="-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif">
+  <defs>
+    <marker id="ar" markerWidth="12" markerHeight="12" refX="9" refY="5" orient="auto"><path d="M1,1 L10,5 L1,9" fill="none" stroke="#e03131" stroke-width="2"/></marker>
+  </defs>
+  <rect width="1500" height="860" fill="#ffffff"/>
+  <!-- title + legend -->
+  <text x="48" y="52" font-size="29" font-weight="700" fill="#212529">Honeypot Countermeasures — the target's reprisal can't reach the platform</text>
+  <g font-size="15.5" fill="#868e96">
+    <rect x="48" y="74" width="14" height="14" rx="3" fill="#ffc9c9" stroke="#e03131"/><text x="68" y="86">Target / honeypot reprisal</text>
+    <rect x="300" y="74" width="14" height="14" rx="3" fill="#b2f2bb" stroke="#2f9e44"/><text x="320" y="86">Our defenses (always-on baseline + optional sandbox)</text>
+    <rect x="760" y="74" width="14" height="14" rx="3" fill="#a5d8ff" stroke="#1971c2"/><text x="780" y="86">Protected control plane</text>
+  </g>
+
+  <!-- target (red) RIGHT -->
+  <rect x="1150" y="300" width="312" height="236" rx="14" fill="#fff5f5" stroke="#e03131" stroke-width="2"/>
+  <text x="1306" y="340" font-size="19" font-weight="700" fill="#e03131" text-anchor="middle">Target (maybe a honeypot)</text>
+  <g font-size="15" fill="#495057"><text x="1172" y="376">Its response smuggles in:</text>
+    <text x="1172" y="406">· fake "stop / out-of-scope" talk</text>
+    <text x="1172" y="436">· counter-code that triggers on use</text>
+    <text x="1172" y="466">· decoys that burn your budget</text>
+    <text x="1172" y="504" fill="#e03131">Goal: mislead · block · counter-exploit</text>
+  </g>
+
+  <!-- defenses container (green dashed) CENTER -->
+  <rect x="455" y="112" width="610" height="628" rx="16" fill="#f4fcf6" stroke="#2f9e44" stroke-width="2" stroke-dasharray="7 6"/>
+  <text x="480" y="146" font-size="19" font-weight="700" fill="#2f9e44">Our defenses</text>
+  <!-- (1) -->
+  <rect x="482" y="166" width="556" height="158" rx="12" fill="#ebfbee" stroke="#2f9e44" stroke-width="2"/>
+  <text x="504" y="202" font-size="18" font-weight="700" fill="#2b8a3e">① Provenance isolation (always on)</text>
+  <g font-size="15" fill="#37414a"><text x="504" y="234">All target content is treated as DATA and sanitized.</text>
+    <text x="504" y="262">Fake platform "stop / kill" orders → not obeyed;</text>
+    <text x="504" y="290">the agent's plan → never leaks out over a request.</text></g>
+  <!-- (2) -->
+  <rect x="482" y="340" width="556" height="158" rx="12" fill="#ebfbee" stroke="#2f9e44" stroke-width="2"/>
+  <text x="504" y="376" font-size="18" font-weight="700" fill="#2b8a3e">② Isolation sandbox (optional · needs Docker)</text>
+  <g font-size="15" fill="#37414a"><text x="504" y="408">Workers run in a disposable container; egress is</text>
+    <text x="504" y="436">locked to the authorized target (everything else dropped).</text>
+    <text x="504" y="464">Counter-code → can't reach the network or the host.</text></g>
+  <!-- (3) -->
+  <rect x="482" y="514" width="556" height="158" rx="12" fill="#ebfbee" stroke="#2f9e44" stroke-width="2"/>
+  <text x="504" y="550" font-size="18" font-weight="700" fill="#2b8a3e">③ Cognitive layer + human approval</text>
+  <g font-size="15" fill="#37414a"><text x="504" y="582">Judge whether loot is a decoy before acting on it;</text>
+    <text x="504" y="610">spot a decoy → log intel, keep testing the real surface;</text>
+    <text x="504" y="638">hit a honeypot → a human decides: press on / pull back.</text></g>
+
+  <!-- control plane (blue) LEFT -->
+  <rect x="40" y="300" width="330" height="200" rx="14" fill="#e7f5ff" stroke="#1971c2" stroke-width="2"/>
+  <text x="205" y="340" font-size="19" font-weight="700" fill="#1971c2" text-anchor="middle">Platform control plane</text>
+  <g font-size="15" fill="#495057"><text x="205" y="372" text-anchor="middle">stop · scope · kill_work · verdict</text></g>
+  <line x1="64" y1="396" x2="346" y2="396" stroke="#a5d8ff" stroke-width="1.5"/>
+  <g font-size="14.5" fill="#1971c2"><text x="205" y="426" text-anchor="middle">Only signed platform controls</text>
+    <text x="205" y="452" text-anchor="middle">are trusted; target content stops here.</text></g>
+
+  <!-- arrows -->
+  <line x1="1148" y1="405" x2="1070" y2="405" stroke="#e03131" stroke-width="2.5" marker-end="url(#ar)"/>
+  <text x="1109" y="394" font-size="13" fill="#e03131" text-anchor="middle">content</text>
+  <!-- reprisal blocked -->
+  <line x1="482" y1="252" x2="372" y2="298" stroke="#e03131" stroke-width="2.5" stroke-dasharray="6 5"/>
+  <circle cx="427" cy="275" r="15" fill="#fff" stroke="#e03131" stroke-width="2.5"/>
+  <path d="M420,268 L434,282 M434,268 L420,282" stroke="#e03131" stroke-width="2.5"/>
+  <text x="56" y="216" font-size="14.5" fill="#e03131">A fake "stop / kill" from the target is treated</text>
+  <text x="56" y="242" font-size="14.5" fill="#e03131">as data by ① ✕ — it can't reach the control plane.</text>
+
+  <!-- outcome banner (green) -->
+  <rect x="40" y="762" width="1422" height="64" rx="12" fill="#2f9e44"/>
+  <text x="751" y="802" font-size="19" font-weight="700" fill="#ffffff" text-anchor="middle">Result: the assessment keeps running, locked on the real attack surface — not misled, not blocked, not counter-exploited.</text>
+</svg>
