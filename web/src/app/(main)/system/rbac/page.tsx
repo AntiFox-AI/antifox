@@ -20,11 +20,35 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
+import { userDisplayName } from "@/lib/system-display";
 import type { RBACRole, RBACUser } from "@/lib/types";
 
 type TFn = ReturnType<typeof useTranslation>["t"];
 
 const SCOPE_KEYS: Record<string, string> = { all: "rbac.scope.all", assigned: "rbac.scope.assigned", own: "rbac.scope.own" };
+const SYSTEM_ROLES = new Set(["admin", "operator", "auditor", "viewer"]);
+const DEFAULT_ROLE_NAMES: Record<string, string> = {
+  admin: "管理员", // i18n-allow: exact seeded role value
+  operator: "操作员", // i18n-allow
+  auditor: "审计员", // i18n-allow
+  viewer: "只读用户", // i18n-allow
+};
+const DEFAULT_ROLE_DESCRIPTIONS: Record<string, string> = {
+  admin: "全局管理权限", // i18n-allow
+  operator: "可执行日常安全工作流，不能管理账号与核心配置", // i18n-allow
+  auditor: "只读查看审计、监控与资产", // i18n-allow
+  viewer: "只读查看被授权资源", // i18n-allow
+};
+
+function roleDisplayName(role: RBACRole, t: TFn) {
+  return role.is_system && SYSTEM_ROLES.has(role.id) && role.name === DEFAULT_ROLE_NAMES[role.id]
+    ? t(`systemRoles.${role.id}.name`, { defaultValue: role.name }) : role.name;
+}
+
+function roleDisplayDescription(role: RBACRole, t: TFn) {
+  return role.is_system && SYSTEM_ROLES.has(role.id) && role.description === DEFAULT_ROLE_DESCRIPTIONS[role.id]
+    ? t(`systemRoles.${role.id}.description`, { defaultValue: role.description }) : role.description;
+}
 
 function scopeLabel(s: string, t: TFn) {
   return SCOPE_KEYS[s] ? t(SCOPE_KEYS[s]) : s;
@@ -65,7 +89,10 @@ export default function RbacPage() {
     void load();
   }, [load]);
 
-  const roleName = useCallback((id: string) => roles.find((r) => r.id === id)?.name ?? id, [roles]);
+  const roleName = useCallback((id: string) => {
+    const role = roles.find((r) => r.id === id);
+    return role ? roleDisplayName(role, t) : id;
+  }, [roles, t]);
 
   return (
     <div className="mx-auto flex w-full max-w-6xl flex-col gap-4">
@@ -163,7 +190,7 @@ function MembersTab({
                     {u.username}
                     {u.is_builtin && <span title={t("rbac.member.builtin")}> 🛡️</span>}
                   </td>
-                  <td className="text-muted-foreground">{u.display_name || "—"}</td>
+                  <td className="text-muted-foreground">{userDisplayName(u, t) || "—"}</td>
                   <td>{(u.role_ids ?? []).map(roleName).join("、") || "—"}</td>
                   <td>
                     {u.enabled ? (
@@ -282,7 +309,7 @@ function UserDialog({
               <SelectContent>
                 {roles.map((r) => (
                   <SelectItem key={r.id} value={r.id}>
-                    {r.name}
+                    {roleDisplayName(r, t)}
                     {r.is_system ? "" : t("rbac.role.customSuffix")}
                   </SelectItem>
                 ))}
@@ -353,8 +380,8 @@ function RolesTab({
               <div key={r.id} className="flex flex-col rounded-xl border p-4">
                 <div className="flex items-start justify-between gap-2">
                   <div>
-                    <h3 className="font-semibold">{r.name}</h3>
-                    <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">{r.description || t("rbac.role.noDesc")}</p>
+                    <h3 className="font-semibold">{roleDisplayName(r, t)}</h3>
+                    <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">{r.description ? roleDisplayDescription(r, t) : t("rbac.role.noDesc")}</p>
                   </div>
                   <Badge variant="outline" className={r.is_system ? "" : "border-violet-500/40 text-violet-600 dark:text-violet-400"}>
                     {r.is_system ? t("rbac.role.system") : t("rbac.role.custom")}
@@ -423,8 +450,8 @@ function RoleDialog({
 }) {
   const { t } = useTranslation();
   const readonly = role?.is_system ?? false;
-  const [name, setName] = useState(role?.name ?? "");
-  const [description, setDescription] = useState(role?.description ?? "");
+  const [name, setName] = useState(role ? roleDisplayName(role, t) : "");
+  const [description, setDescription] = useState(role ? roleDisplayDescription(role, t) : "");
   const [scope, setScope] = useState(role?.scope ?? "assigned");
   const [selected, setSelected] = useState<Set<string>>(new Set(role?.permissions ?? ["auth:self", "dashboard:read"]));
   const [search, setSearch] = useState("");

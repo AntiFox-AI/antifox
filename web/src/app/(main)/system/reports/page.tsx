@@ -25,6 +25,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
+import { reportTemplateDisplay } from "@/lib/system-display";
 import type { Finding, Personnel, ReportRecord, ReportSettings, ReportTemplate, Task } from "@/lib/types";
 import { taskLabel, taskMap } from "@/lib/task-label";
 
@@ -456,8 +457,8 @@ export default function ReportsPage() {
             <TableBody>
               {templates.map((tpl) => (
                 <TableRow key={tpl.id}>
-                  <TableCell className="font-medium">{tpl.name}</TableCell>
-                  <TableCell className="text-muted-foreground">{tpl.company_name || "—"}</TableCell>
+                  <TableCell className="font-medium">{reportTemplateDisplay(tpl, t).name}</TableCell>
+                  <TableCell className="text-muted-foreground">{reportTemplateDisplay(tpl, t).company || "—"}</TableCell>
                   <TableCell className="text-muted-foreground text-xs">{localeName(t, tpl.locale)}</TableCell>
                   <TableCell className="text-right">
                     <Button size="icon" variant="ghost" onClick={() => openEditTemplate(tpl)}>
@@ -565,7 +566,7 @@ export default function ReportsPage() {
                     <SelectItem value="none">{t("reports.templateNone")}</SelectItem>
                     {templates.map((tpl) => (
                       <SelectItem key={tpl.id} value={String(tpl.id)}>
-                        {tpl.name}
+                        {reportTemplateDisplay(tpl, t).name}
                       </SelectItem>
                     ))}
                   </SelectContent>
