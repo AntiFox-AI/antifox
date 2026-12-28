@@ -23,6 +23,8 @@ ARG APT_MIRROR=mirrors.ustc.edu.cn
 ENV PLAYWRIGHT_DOWNLOAD_HOST=${PW_DOWNLOAD_HOST}
 
 RUN set -eux; \
+    # PW_DOWNLOAD_HOST 置空（如海外 CI）时去掉该变量，让 Playwright 使用默认下载地址
+    if [ -z "${PW_DOWNLOAD_HOST}" ]; then unset PLAYWRIGHT_DOWNLOAD_HOST; fi; \
     if [ -n "${APT_MIRROR}" ]; then \
       sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \
     fi; \

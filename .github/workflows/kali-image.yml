@@ -21,6 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3 # arm64 交叉构建（Apple Silicon / ARM 服务器）
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -38,5 +39,11 @@ jobs:
         with:
           context: deploy/kali
           push: true
+          platforms: linux/amd64,linux/arm64
+          # CI 在海外机房：改用官方源（Dockerfile 默认是国内镜像，便于国内服务器本地构建）
+          build-args: |
+            KALI_MIRROR=http://kali.download/kali
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
