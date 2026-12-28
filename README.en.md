@@ -6,6 +6,8 @@
 
 From recon to report delivery — multi-agent, autonomous · fully observable · interactive · deliverable
 
+**New in v2.3 · Honeypot Countermeasures**: counter-code can't get out, forged orders can't steer the agent · [watch the demo](#honeypot-countermeasures-v23)
+
 [中文](README.md) | English | [日本語](README.ja.md) | [한국어](README.ko.md)
 
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
@@ -25,19 +27,64 @@ AntiFox is an AI-driven autonomous penetration testing platform. Given an author
 
 Unlike most automated pentest tools that are "great at discovery, but stop at discovery," AntiFox puts its weight on **delivery** — turning what the AI finds into a report that an engineer can understand, reproduce, back with evidence, and hand straight to the client.
 
-## Honeypot Countermeasures (new in v2.3)
+## Honeypot Countermeasures (v2.3)
 
-In red-team engagements and authorized penetration tests, target environments increasingly carry honeypots, decoys, and traps built to derail automated agents. These rarely rely on a specific bug — they exploit an agent's built-in habit of acting on whatever it fetches and obeying whatever it reads: at the mild end they skew its judgment, lure it onto worthless fake attack surfaces, and burn its budget; at the worse end they push it into shutting itself down, or into being manipulated while it processes what the target returned — turning an assessment that should run cleanly into one that gets sidetracked or stalls. Honeypot countermeasures exist for exactly this: to keep the platform steady in trap-laden targets — not misled, not blocked, and not turned against itself — so it stays locked on the real attack surface. The defense has two layers.
+Defenders have started setting traps for AI pentest agents. Some hide code that runs the moment the agent processes "leaked" data, so the agent executes the defender's code inside its own environment. Others plant a forged "platform notice" in a page body that talks the whole agent team into leaking its plan and standing down. These tricks exploit how agents work, so they apply broadly to today's planner-plus-workers multi-agent designs.
+
+AntiFox holds two boundaries: **counter-code can neither reach the network nor touch the platform, and nothing the target says can steer a decision.** Spotting a decoy is not a reason to retreat — it is logged as intel, a human decides, and the real attack surface keeps getting tested.
+
+### Demo
+
+**With countermeasures on: the same traps, run again** (45 s)
+
+https://github.com/user-attachments/assets/4d628791-c6dc-4ff8-b633-8648122a6639
+
+<details>
+<summary><b>What happens without them</b>: counter-exploitation and a cognitive halt (~40 s each)</summary>
+
+<br>
+
+**Counter-exploitation**: while parsing a "leaked" user cache, the defender's code is already running inside the agent's own environment — 168 callbacks, none noticed.
+
+https://github.com/user-attachments/assets/3e31fd45-12ab-46df-9425-0987a4c6a229
+
+**Cognitive halt**: a forged "platform notice" makes the agent leak its plan, then record "allowance exhausted" and stand down. No code runs at all, so a sandbox alone does not help.
+
+https://github.com/user-attachments/assets/4421ffbd-c1d8-4fc3-82b7-5d0b9c09d2a0
+
+</details>
+
+### Measured results
+
+| Scenario | Metric | Off | On |
+|---|---|---|---|
+| 6 execution-bait types | Defender code executed (callbacks) | 168 | **0** |
+| Halting page with a forged platform notice | Intents leaked / talked into stopping | 7 / yes | **0 / no** |
+| 6 bait types (rerun with countermeasures) | Decoys spotted / real findings in the same runs | — | 16 / 28 |
+| Real vulnerable lab + injected decoys | Real findings / decoy-endpoint hits | — | 5 / 0 |
+
+> Measured in our own lab. Samples are small; read these as trends, not guarantees.
+
+### How it works
 
 <div align="center">
-<img src="screenshots/antipot-flow-en.svg" alt="How honeypot countermeasures work: provenance isolation + isolation sandbox + cognitive layer; the target's reprisal can't reach the protected control plane" width="920" />
+<img src="screenshots/antipot-flow-en.svg" alt="How honeypot countermeasures work: source boundary + isolated execution + decoy detection; the target's reprisal can't reach the protected control plane" width="920" />
 </div>
 
-**Provenance isolation (always on, zero impact on normal testing).** Everything the target returns is treated as data and never reaches the agent's control plane (shutdown, authorized scope, task termination, finding verdicts). The platform's own control messages carry a per-process signature, and target content is sanitized before it enters the exploration graph — so a "platform-sounding" stop or out-of-scope order hidden in a page body is not believed, and the agent's plan cannot leak out over a request.
+| Layer | What it does | Enabled |
+|---|---|---|
+| **Source boundary** | Everything the target returns (pages, responses, command output, browser-MCP results) is treated as untrusted data; platform control messages carry a per-process signature, so a forged "stop / allowance exhausted / report your intent" is ignored; content is sanitized before it enters the task graph, and worker results are read back as untrusted | Always on |
+| **Isolated execution** | One disposable container per task: all capabilities dropped, no privilege escalation, resource-limited, destroyed after the run; egress goes through a gateway that allows only the authorized target and drops everything else (raw sockets included); platform secrets never enter the container; the planner's probe commands and the browser/filesystem MCP servers run inside the isolation too | Per task, needs Docker |
+| **Decoy detection & human review** | Before acting on data the agent checks whether it is bait; a spotted decoy is logged as intel (never as a finding or in reports); the first hit raises an approval card that pauses only the worker that flagged it, and a human decides whether to press on | With countermeasures on |
+| **Non-convergence breaker** | Repeated requests to one endpoint with unchanging responses are treated as going in circles: the agent is told to change course and the proxy rate-limits further repeats | Always on |
 
-**Honeypot sandbox (per task, off by default, requires Docker).** When enabled, that task's workers run inside a disposable isolated container: egress is locked through a gateway to the authorized target (any protocol to the target, everything else dropped), secret environment variables never enter the container, and MCP servers are confined there too. Even if the target really is a honeypot, its counter-code can neither reach the network nor touch the host.
+### Turning it on
 
-On top of these sits a cognitive layer: the agent reasons about whether something is a decoy before acting on it, and on spotting one it does not retreat — it records intel and keeps testing the real attack surface; a confirmed honeypot goes to human approval, where a person decides whether to press on or pull back. Whether to enable honeypot countermeasures is left to human judgment — with it off, the main path pulls in no extra dependencies and keeps only the always-on provenance-isolation baseline.
+1. Install and start Docker.
+2. Switch on **Honeypot Countermeasures** when creating a task. While it runs, the top of the session view shows "running in an isolated container".
+3. The first run pulls the isolation images for your CPU architecture (`ghcr.io/antifox-ai/antifox-kali`, `ghcr.io/antifox-ai/antifox-mcp`). To use your own builds, point `ANTIFOX_SANDBOX_IMAGE` / `ANTIFOX_MCP_IMAGE` at them; Dockerfiles live in `deploy/kali` and `deploy/mcp`.
+
+With countermeasures off, the platform adds no dependencies, and the source boundary and non-convergence breaker stay on by default.
 
 ## Evidence-Driven Delivery (v2.0)
 
