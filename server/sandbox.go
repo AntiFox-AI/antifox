@@ -119,8 +119,8 @@ type SandboxConfig struct {
 	AddHosts   map[string]string // target host -> IP, injected as --add-host (resolve without external DNS)
 
 	// --- Model B: L3 egress firewall (sealed mode) ---
-	Sealed       bool     // enable the gateway sidecar + iptables scope pinning
-	TargetIPs    []string // authorized egress IPs (ANY protocol); everything else DROPped
+	Sealed    bool     // enable the gateway sidecar + iptables scope pinning
+	TargetIPs []string // authorized egress IPs (ANY protocol); everything else DROPped
 	// HostGatewayPorts: TCP ports on the Docker host-gateway to allow EGRESS to, beyond
 	// the proxy port — used only when the task targets a host-local service (localhost/
 	// 127.0.0.1 translated to host.docker.internal), so the sandbox can reach the
@@ -156,9 +156,12 @@ func NewDockerSandbox(ctx context.Context, cfg SandboxConfig) (*DockerSandbox, e
 		workdir:   cfg.ScratchDir,
 		image:     cfg.Image,
 		proxyPort: cfg.ProxyPort,
-		targets:   len(cfg.TargetIPs),
-		sealed:    cfg.Sealed,
-		started:   time.Now(),
+		// Authorized egress targets = resolved remote IPs + host-local targets allowed via
+		// the host-gateway port (a loopback target has no TargetIP — it is reached through
+		// HostGatewayPorts — so counting only TargetIPs undercounted localhost tasks to 0).
+		targets: len(cfg.TargetIPs) + len(cfg.HostGatewayPorts),
+		sealed:  cfg.Sealed,
+		started: time.Now(),
 	}
 	_ = exec.Command("docker", "rm", "-f", sb.name).Run() // clear any stale container
 
@@ -176,7 +179,7 @@ func NewDockerSandbox(ctx context.Context, cfg SandboxConfig) (*DockerSandbox, e
 	args := []string{
 		"run", "-d", "--name", sb.name,
 		"--entrypoint", "sleep", // keep idle regardless of the image's own entrypoint
-		"--cap-drop", "ALL",     // sandbox has NO NET_ADMIN → cannot touch the firewall
+		"--cap-drop", "ALL", // sandbox has NO NET_ADMIN → cannot touch the firewall
 		"--security-opt", "no-new-privileges",
 		"--memory", "2048m", "--pids-limit", "512",
 		"-v", cfg.ScratchDir + ":" + cfg.ScratchDir,

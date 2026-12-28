@@ -9,10 +9,10 @@ import (
 	"sync"
 	"time"
 
-	"antifox/engine/harness"
-	"antifox/engine/llm"
 	"antifox/agent"
 	"antifox/db"
+	"antifox/engine/harness"
+	"antifox/engine/llm"
 	"antifox/intercept"
 )
 
@@ -124,6 +124,17 @@ func (e *Engine) cancelExec(taskID string) {
 func (e *Engine) Resume(t *Task) {
 	e.paused.Delete(t.ID)
 	t.Notify()
+}
+
+// SetDeadline refreshes the cached absolute deadline (unix; 0 = none) — used after a
+// resume pushed deadline_at back by the paused duration, so the coordinator and the
+// next run's TaskClock see the extended deadline. Call it BEFORE Resume.
+func (e *Engine) SetDeadline(taskID string, dl int64) {
+	if dl > 0 {
+		e.deadline.Store(taskID, dl)
+	} else {
+		e.deadline.Delete(taskID)
+	}
 }
 
 // potDecidedContinue reports whether this task's first suspected-honeypot approval was
@@ -492,6 +503,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			emit := func(r db.Activity) { e.emitActivity(t, r) }
 			ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
 			ectx = agent.WithAntiPot(ectx, t.AntiPot)                 // 反pot: planner 注入反欺骗提示词
+			if sb := e.sandboxFor(t.ID); sb != nil {                  // 反pot: planner 的 Bash（开局轻量探测）也进同一个一次性沙箱，
+				ectx = agent.WithSandbox(ectx, sb, sb.WorkDir()) // 不在宿主机执行——与 worker 一致
+			}
 			log.Printf("[planner] task %s 规划中…", t.ID)
 			// round marker: each Plan() is one planner round; emit a boundary so the
 			// UI can separate rounds in the transcript (kind='round').

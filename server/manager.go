@@ -667,13 +667,30 @@ func (m *Manager) LoadExisting() []*Task {
 	return loaded
 }
 
-// SetTaskPaused persists a task's paused state.
-func (m *Manager) SetTaskPaused(id string, paused bool) error {
+// SetTaskPaused persists a task's paused state (survives restart) and mirrors it on the
+// live handle. Un-pausing also pushes the deadline back by the paused duration (the
+// timeout freezes while paused); the resulting deadline unix is returned (0 = 不限/未运行)
+// so the caller can refresh the engine's cached deadline before the task runs again.
+func (m *Manager) SetTaskPaused(id string, paused bool) (int64, error) {
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return m.pg.SetPaused(n, paused)
+	dl, err := m.pg.SetPaused(n, paused)
+	if err != nil {
+		return 0, err
+	}
+	var dlUnix int64
+	if dl != nil {
+		dlUnix = dl.Unix()
+	}
+	m.mu.Lock()
+	if t := m.tasks[id]; t != nil {
+		t.Paused = paused
+		t.DeadlineAt = dlUnix
+	}
+	m.mu.Unlock()
+	return dlUnix, nil
 }
 
 // TaskStatus returns a task's current in-memory status (empty if unknown).
@@ -733,6 +750,7 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 	m.mu.Lock()
 	if t := m.tasks[id]; t != nil {
 		t.Status = status
+		t.Paused = false // 终态即不再"暂停"（与 DB 一致）
 		if t.CompletedAt == 0 {
 			t.CompletedAt = time.Now().Unix()
 		}
@@ -757,6 +775,7 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 		// mirror the DB's completed_at stamp on the live handle so the DTO shows the
 		// finish time without a reload (terminal → stamp once; else clear).
 		if pgdb.IsTerminal(status) {
+			t.Paused = false // 终态即不再"暂停"（与 DB 一致）
 			if t.CompletedAt == 0 {
 				t.CompletedAt = time.Now().Unix()
 			}

@@ -195,6 +195,14 @@ func plannerSystem(goal, workDir string, antipot bool) string {
 // wakes). They are surfaced in the prompt so the planner focuses on the fresh
 // yields of what just finished.
 func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal string, doneIntents []int64, emit func(db.Activity)) (met bool, reason string, err error) {
+	// 反pot: 任务沙箱若在 ctx 中，planner 的 Bash 与 worker 一样路由进一次性容器执行，
+	// 工作目录换成任务 scratch（同绝对路径挂进容器）；不在 ctx 中则保持原行为（宿主机执行）。
+	var sandbox actool.Sandbox
+	sandboxWD := ""
+	if sbx, ok := sandboxFrom(ctx); ok {
+		sandbox = sbx.SB
+		sandboxWD = sbx.WorkDir
+	}
 	tsx := NewToolSet(ts, "planner")
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
@@ -223,7 +231,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if p.projectDocs != nil {
 		project = p.projectDocs(taskID)
 	}
-	system, boundary := deferredSystem(plannerSystem(goal, p.workDir, antiPotFrom(ctx))+project+situational, def)
+	promptWD := p.workDir
+	if sandboxWD != "" {
+		promptWD = sandboxWD
+	}
+	system, boundary := deferredSystem(plannerSystem(goal, promptWD, antiPotFrom(ctx))+project+situational, def)
 	// planner 无自身墙钟预算;有 deadline 时把 MaxDuration 夹逼到剩余,让在跑的规划轮在
 	// 任务到点时进收尾(因超时→任务超时词,因步数→per-run 词)。
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, 0)
@@ -250,6 +262,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		TavilySearchAPIKey: p.webSearch.TavilyKey,
 		WebSearchProxy:     p.webSearch.Proxy,
 		BashEnv:            proxyEnv(p.proxyAddr, p.proxyCACert), // Bash 子命令默认走代理+信任 CA
+		WorkingDir:         sandboxWD,                            // 反pot: 沙箱 scratch；空 = 原行为
+		Sandbox:            sandbox,                              // 反pot: Bash 进一次性沙箱（nil = 宿主机）
 		ControlSecret:      controlSecret,                        // 授权容纳(基座,常开)
 		UntrustedOutput:    untrustedOutputTool,
 		MaxTurns:           p.maxTurns, // 0 = unlimited (configurable in agent management)

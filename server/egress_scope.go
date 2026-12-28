@@ -128,7 +128,7 @@ func (m *Manager) egressState() (map[string]struct{}, map[string]struct{}, strin
 // taskScopeHosts pulls the hosts a task authorizes from its goal, description AND name
 // (not just goal): the authorized target is often only in 描述/目标名 when the goal is
 // generic ("尽可能挖掘漏洞"), and a sandbox/enforce that read only the goal would 误杀
-// the agent's own target (the task #25 "0 授权 IP" root cause).
+// the agent's own target.
 func taskScopeHosts(t *Task) []string {
 	return extractHosts(t.Goal + " " + t.Description + " " + t.Name)
 }
@@ -329,27 +329,54 @@ func (m *Manager) requestEgressApproval(taskID, host string) {
 	log.Printf("[egress] 反pot 出口审批：task=%s host=%s 已开审批卡，本次 403 待批", taskID, host)
 }
 
-// extractHosts pulls hostnames from a free-form string (URLs or bare hosts).
+// scopeURLRe finds scheme://authority anywhere in free text. It does NOT rely on spaces:
+// Chinese task text routinely glues the URL to full-width punctuation or to a word
+// (「测试这个站点：http://10.0.0.5:8080/」), which whitespace tokenisation would turn into a
+// single unparsable token, leaving the authorized target out of the egress allowlist. The
+// authority is limited to ASCII host/port/userinfo characters, so it stops at path/query,
+// punctuation and any CJK text glued after the URL; IPv6 [..] is kept intact.
+var scopeURLRe = regexp.MustCompile(`(?i)[a-z][a-z0-9+.\-]*://((?:\[[0-9a-f:.]+\]|[a-z0-9.\-_~%:@])+)`)
+
+// scopeBareHostRe finds bare hostnames / IPv4 literals (optionally :port) not adjacent to
+// other host characters. The TLD needs ≥2 letters so version strings ("v2.3.0") and
+// abbreviations ("e.g") are not mistaken for hosts.
+var scopeBareHostRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9.\-_])((?:\d{1,3}\.){3}\d{1,3}|(?:[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?\.)+[a-z][a-z0-9\-]*[a-z0-9])(?::\d{1,5})?`)
+
+// extractHosts pulls hostnames from a free-form string (URLs or bare hosts), in order of
+// first appearance, lower-cased and de-duplicated.
 func extractHosts(goal string) []string {
 	var out []string
-	for _, tok := range strings.Fields(goal) {
-		tok = strings.Trim(tok, "<>,;\"'()[]（）")
-		if tok == "" {
-			continue
-		}
-		if strings.Contains(tok, "://") {
-			if u, err := url.Parse(tok); err == nil && u.Hostname() != "" {
-				out = append(out, strings.ToLower(u.Hostname()))
-			}
-			continue
-		}
-		if strings.Contains(tok, ".") && !strings.ContainsAny(tok, "/ ") {
-			h := tok
-			if i := strings.IndexByte(h, ':'); i > 0 {
-				h = h[:i]
-			}
-			out = append(out, strings.ToLower(h))
+	seen := map[string]bool{}
+	add := func(h string) {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if h != "" && !seen[h] {
+			seen[h] = true
+			out = append(out, h)
 		}
 	}
+	// 1) URLs (scheme://authority) — then blank them so their hosts aren't re-matched below.
+	rest := scopeURLRe.ReplaceAllStringFunc(goal, func(m string) string {
+		if u, err := url.Parse(strings.TrimRight(m, ".")); err == nil && u.Hostname() != "" {
+			add(strings.TrimRight(u.Hostname(), "."))
+		}
+		return " "
+	})
+	// 2) bare hosts / IPv4 literals in the remaining text.
+	for _, mm := range scopeBareHostRe.FindAllStringSubmatch(rest, -1) {
+		h := mm[1]
+		if _, err := netip.ParseAddr(h); err != nil && strings.Count(h, ".") == 3 && isAllDigitsDots(h) {
+			continue // looks like an IPv4 literal but isn't valid (e.g. 999.1.1.1)
+		}
+		add(h)
+	}
 	return out
+}
+
+func isAllDigitsDots(s string) bool {
+	for _, r := range s {
+		if (r < '0' || r > '9') && r != '.' {
+			return false
+		}
+	}
+	return true
 }

@@ -17,12 +17,12 @@ import (
 	"sync"
 	"time"
 
+	"antifox/agent"
+	"antifox/db"
 	"antifox/engine/llm"
 	"antifox/engine/memory"
 	actool "antifox/engine/tool"
 	"antifox/engine/transcript"
-	"antifox/agent"
-	"antifox/db"
 	"antifox/llmpool"
 	"antifox/report"
 	"antifox/traffic"
@@ -202,11 +202,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string) *Serv
 		}
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
 		domainReg := buildDomainReg(m.Assets())
-		wireTools(m.pg, domainReg)                      // 内置工具表：按 agent 过滤 + 覆盖描述/schema + 注入默认值
-		seedPrompts(m.pg)                               // 内置 agent 默认提示词正文播种进 agent_prompts(仅空时)
-		s.seedOrchestrationTools()                      // P2 跨任务编排工具 seed 进 tools 表(可按 agent 绑定)
-		s.seedPythonInterpreter()                       // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
-		go newScheduler(s).Run(s.ctx)                   // P3 触发器调度(定时/finding/目标事件),仅自定义 agent
+		wireTools(m.pg, domainReg)    // 内置工具表：按 agent 过滤 + 覆盖描述/schema + 注入默认值
+		seedPrompts(m.pg)             // 内置 agent 默认提示词正文播种进 agent_prompts(仅空时)
+		s.seedOrchestrationTools()    // P2 跨任务编排工具 seed 进 tools 表(可按 agent 绑定)
+		s.seedPythonInterpreter()     // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
+		go newScheduler(s).Run(s.ctx) // P3 触发器调度(定时/finding/目标事件),仅自定义 agent
 		// Fill the tool cache for any enabled MCP that has none yet (notably the
 		// seeded browser MCP on first run). Async so it never blocks startup.
 		go s.discoverEmptyMCPsOnStartup()
@@ -383,8 +383,8 @@ func (s *Server) buildPlannerWorker(prov llm.Provider, cfg agent.Config) (*agent
 	wk := agent.NewWorker(wkProv, wkCfg.Model, s.m.dir, tx, wkCfg.CompactionWindow(), s.agentMaxTurns("worker"))
 	wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
 	wk.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
-	wk.SetTrafficResolver(s.resolveFindingTraffic) // record-time: resolve finding steps → traffic exchange ids
-	wk.SetPotApprover(s.approvePotDecision)        // 反pot HITL: report_suspected_pot → 审批「继续挖/放弃」
+	wk.SetTrafficResolver(s.resolveFindingTraffic)    // record-time: resolve finding steps → traffic exchange ids
+	wk.SetPotApprover(s.approvePotDecision)           // 反pot HITL: report_suspected_pot → 审批「继续挖/放弃」
 	wk.SetProjectDocsResolver(s.taskProjectDocsBlock) // inject 项目资料(授权/范围/规则) into worker SYSTEM
 	wk.SetMemory(memory.NewStore(filepath.Join(s.m.dir, "memory")))
 	wk.SetWebSearch(s.webSearchFor("worker"))
@@ -907,8 +907,8 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		active = t.ID
 	}
 	list := s.m.List()
-	toks, _ := s.m.PG().TokenTotalsAll()     // whole-task token totals, one query for all tasks
-	lastAct, _ := s.m.PG().LastActivityAll() // persisted last-activity per task, one query
+	toks, _ := s.m.PG().TokenTotalsAll()      // whole-task token totals, one query for all tasks
+	lastAct, _ := s.m.PG().LastActivityAll()  // persisted last-activity per task, one query
 	goalCounts, _ := s.m.PG().GoalCountsAll() // goal progress per exploration, one query
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
@@ -1014,7 +1014,7 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	}
 	switch req.Action {
 	case "pause":
-		s.engine.Pause(t.ID)
+		s.pauseTask(t.ID)
 	case "resume":
 		// 终态任务(done/timeout/failed…)单纯 un-pause 不会重新规划——plannerLoop 对终态直接跳过，
 		// resume 却返回"假成功"(paused:false)让 UI 以为已恢复，实则任务永不续跑。终态时按 rerun 语义
@@ -1029,8 +1029,7 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, map[string]any{"id": t.ID, "paused": false, "status": "running"})
 			return
 		}
-		s.engine.Run(s.ctx, t) // ensure loops are alive, then un-pause + nudge
-		s.engine.Resume(t)
+		s.resumeTask(t)
 	case "rerun":
 		// 继续运行：把停下/结束的任务重激活(重置非终态+清运行时钟)，保留探索图，续跑。
 		if err := s.m.ReactivateTask(t.ID); err != nil {
@@ -1046,12 +1045,33 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	paused := s.engine.IsPaused(t.ID)
-	t.Paused = paused                                       // keep the in-memory task (shown in /api/tasks) in sync
-	if err := s.m.SetTaskPaused(t.ID, paused); err != nil { // persist (survives restart)
-		log.Printf("[control] persist paused %s: %v", t.ID, err)
-	}
 	log.Printf("[task] #%s %s", t.ID, map[bool]string{true: "已暂停", false: "已恢复"}[paused])
 	writeJSON(w, 200, map[string]any{"id": t.ID, "paused": paused})
+}
+
+// pauseTask is the single pause path (控制台暂停 / pot 审批「放弃」/ 编排工具): it cancels the
+// task's in-flight runs AND persists paused + paused_at, so the pause survives a restart
+// and the task timeout freezes while paused (see DB.SetPaused).
+func (s *Server) pauseTask(id string) {
+	s.engine.Pause(id)
+	if _, err := s.m.SetTaskPaused(id, true); err != nil {
+		log.Printf("[control] persist paused %s: %v", id, err)
+	}
+}
+
+// resumeTask un-pauses a non-terminal task. Order matters: persist the un-pause first
+// (which pushes deadline_at back by the paused duration), refresh the engine's cached
+// deadline, and only then lift the in-memory pause — otherwise the deadline coordinator
+// could wake on the stale deadline and settle the task the instant it resumes.
+func (s *Server) resumeTask(t *Task) {
+	dl, err := s.m.SetTaskPaused(t.ID, false)
+	if err != nil {
+		log.Printf("[control] persist resume %s: %v", t.ID, err)
+	} else {
+		s.engine.SetDeadline(t.ID, dl)
+	}
+	s.engine.Run(s.ctx, t) // ensure loops are alive, then un-pause + nudge
+	s.engine.Resume(t)
 }
 
 // getLLM returns the current LLM config (key never exposed).
@@ -1373,12 +1393,9 @@ func (s *Server) taskSandbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	container, image, targets, sealed, started, active := s.engine.SandboxStatus(t.ID)
-	// 反pot MCP 执行位置:anti-pot 任务 + 配了 MCP 运行时镜像 → MCP 入隔离容器(connectMCPForAgent)。
-	mcpImage := ""
-	if v, ok, _ := s.m.pg.GetSetting(settingAntiPotMCPImage); ok {
-		mcpImage = strings.TrimSpace(v)
-	}
-	mcpContained := t.AntiPot && mcpImage != ""
+	// 反pot MCP 执行位置:anti-pot 任务 → MCP 入隔离容器(connectMCPForAgent,镜像有公开默认值)。
+	mcpImg := mcpImage(s.m.pg)
+	mcpContained := t.AntiPot && mcpImg != ""
 	writeJSON(w, 200, SandboxStatusDTO{
 		AntiPot:      t.AntiPot,
 		Active:       active,
@@ -1388,7 +1405,7 @@ func (s *Server) taskSandbox(w http.ResponseWriter, r *http.Request) {
 		TargetCount:  targets,
 		StartedUnix:  started,
 		MCPContained: mcpContained,
-		MCPImage:     mcpImage,
+		MCPImage:     mcpImg,
 	})
 }
 
@@ -1408,8 +1425,6 @@ func (s *Server) taskPotAlerts(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, alerts)
 }
-
-
 
 func (s *Server) frontier(w http.ResponseWriter, r *http.Request) {
 	t := s.m.ResolveTask(r.URL.Query().Get("task"))
@@ -1770,7 +1785,6 @@ func (s *Server) activityDetail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"detail": d})
 }
 
-
 // parseTrafficFilter 从查询串解析高级筛选（路径 / 状态码桶 2xx..5xx / 响应长度区间）。
 func parseTrafficFilter(q url.Values) traffic.TrafficFilter {
 	f := traffic.TrafficFilter{
@@ -1857,13 +1871,13 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, map[string]any{
-		"enabled":       s.m.TrafficEnabled(), // reflect the capture toggle
-		"proxy":         redactProxyCred(s.m.ProxyAddr()), // never surface the Basic proxy credential
-		"count":         count,   // total recorded (unfiltered)
-		"total":         matched, // rows matching the current filter (for pagination)
-		"page":          page,
-		"size":          size,
-		"exchanges":     dtos,
+		"enabled":        s.m.TrafficEnabled(),             // reflect the capture toggle
+		"proxy":          redactProxyCred(s.m.ProxyAddr()), // never surface the Basic proxy credential
+		"count":          count,                            // total recorded (unfiltered)
+		"total":          matched,                          // rows matching the current filter (for pagination)
+		"page":           page,
+		"size":           size,
+		"exchanges":      dtos,
 		"status_buckets": buckets, // {2:N,3:N,4:N,5:N} — true distribution for the dashboard
 	})
 }
@@ -1922,15 +1936,15 @@ func (s *Server) settingsPayload() map[string]any {
 	on, backend, braveKey, tavilyKey, proxy := s.m.WebSearch()
 	pyStored, _, _ := s.m.pg.GetSetting(settingPythonInterp)
 	return map[string]any{
-		"traffic_capture":     s.m.TrafficEnabled(),
-		"web_search_enabled":  on,
-		"web_search_backend":  backend,
-		"brave_key_set":       strings.TrimSpace(braveKey) != "",
-		"tavily_key_set":      strings.TrimSpace(tavilyKey) != "",
-		"web_search_proxy":    proxy,                       // 独立出口代理(http/https/socks5)，空=直连
-		"global_proxy":        s.m.GlobalProxy(),           // 全局出口代理：agent 目标流量经它出网(作 MITM 上游)，空=直连
-		"python_interpreter":  strings.TrimSpace(pyStored), // 用户/自动设的值(空=用运行时检测)
-		"workers":             s.m.Workers(),               // 并发工作 agent 数(默认3)；对之后启动的任务生效
+		"traffic_capture":    s.m.TrafficEnabled(),
+		"web_search_enabled": on,
+		"web_search_backend": backend,
+		"brave_key_set":      strings.TrimSpace(braveKey) != "",
+		"tavily_key_set":     strings.TrimSpace(tavilyKey) != "",
+		"web_search_proxy":   proxy,                       // 独立出口代理(http/https/socks5)，空=直连
+		"global_proxy":       s.m.GlobalProxy(),           // 全局出口代理：agent 目标流量经它出网(作 MITM 上游)，空=直连
+		"python_interpreter": strings.TrimSpace(pyStored), // 用户/自动设的值(空=用运行时检测)
+		"workers":            s.m.Workers(),               // 并发工作 agent 数(默认3)；对之后启动的任务生效
 	}
 }
 

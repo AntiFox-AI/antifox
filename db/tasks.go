@@ -120,10 +120,25 @@ func (d *DB) GetTask(id int64) (*Task, error) {
 	return t, nil
 }
 
-// SetPaused persists a task's paused flag.
-func (d *DB) SetPaused(id int64, paused bool) error {
-	_, err := d.Exec(`UPDATE tasks SET paused=$1 WHERE id=$2`, paused, id)
-	return err
+// SetPaused persists a task's paused flag and freezes its timeout across the pause:
+// pausing records paused_at (first pause wins); un-pausing pushes deadline_at back by
+// the paused duration and clears paused_at, in one statement. Returns the resulting
+// deadline (nil = no timeout / not yet stamped).
+func (d *DB) SetPaused(id int64, paused bool) (*time.Time, error) {
+	var deadline *time.Time
+	var err error
+	if paused {
+		err = d.QueryRow(`UPDATE tasks SET paused=true, paused_at=COALESCE(paused_at, now())
+ WHERE id=$1 RETURNING deadline_at`, id).Scan(&deadline)
+	} else {
+		err = d.QueryRow(`UPDATE tasks
+   SET paused=false,
+       deadline_at = CASE WHEN deadline_at IS NOT NULL AND paused_at IS NOT NULL
+                          THEN deadline_at + (now() - paused_at) ELSE deadline_at END,
+       paused_at = NULL
+ WHERE id=$1 RETURNING deadline_at`, id).Scan(&deadline)
+	}
+	return deadline, err
 }
 
 // SetStatus updates a task's lifecycle status. Entering a terminal state
@@ -134,7 +149,10 @@ func (d *DB) SetStatus(id int64, status string) error {
 	_, err := d.Exec(`
 UPDATE tasks
    SET status = $1,
-       completed_at = CASE WHEN $1 IN ('done','failed','timeout') THEN COALESCE(completed_at, now()) ELSE NULL END
+       completed_at = CASE WHEN $1 IN ('done','failed','timeout') THEN COALESCE(completed_at, now()) ELSE NULL END,
+       -- 进入终态即不再"暂停"：清掉暂停标记，避免已完成任务仍显示"已暂停"
+       paused    = CASE WHEN $1 IN ('done','failed','timeout') THEN false ELSE paused END,
+       paused_at = CASE WHEN $1 IN ('done','failed','timeout') THEN NULL ELSE paused_at END
  WHERE id = $2`, status, id)
 	return err
 }
@@ -147,7 +165,8 @@ func (d *DB) SetTerminalStatusGuarded(id int64, status string) (won bool, err er
 	res, err := d.Exec(`
 UPDATE tasks
    SET status = $1,
-       completed_at = COALESCE(completed_at, now())
+       completed_at = COALESCE(completed_at, now()),
+       paused = false, paused_at = NULL -- 进入终态即不再"暂停"
  WHERE id = $2 AND status NOT IN ('done','failed','timeout')`, status, id)
 	if err != nil {
 		return false, err
@@ -180,7 +199,7 @@ UPDATE tasks
 // The exploration graph (findings/facts/assets) is untouched — the run continues.
 func (d *DB) ReactivateTask(id int64) error {
 	_, err := d.Exec(`UPDATE tasks
-	   SET status='running', completed_at=NULL, first_run_at=NULL, deadline_at=NULL
+	   SET status='running', completed_at=NULL, first_run_at=NULL, deadline_at=NULL, paused_at=NULL
 	 WHERE id=$1`, id)
 	return err
 }

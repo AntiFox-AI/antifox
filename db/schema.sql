@@ -276,6 +276,9 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';  -- �
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS egress TEXT NOT NULL DEFAULT '';
 -- 蜜罐对抗：开启后该任务的 worker 在一次性隔离沙箱内执行、出口锁定授权目标。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS antipot BOOLEAN NOT NULL DEFAULT false;
+-- 暂停时刻：暂停期间冻结任务超时——恢复时 deadline_at 顺延 (now - paused_at)，再清空。
+-- 落库而非只记内存，服务在暂停期间重启也不丢。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS paused_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_tasks_alive  ON tasks(created_at DESC) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)          WHERE deleted_at IS NULL;
 DROP TRIGGER IF EXISTS trg_tasks_upd ON tasks;

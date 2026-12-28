@@ -5,14 +5,15 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"antifox/agent"
+	"antifox/db"
 	"antifox/engine/mcp"
 	actool "antifox/engine/tool"
-	"antifox/db"
 	"antifox/mcphttp"
 )
 
@@ -42,12 +43,30 @@ func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 	}
 }
 
-// settingAntiPotMCPImage names the admin-configured MCP runtime image used to run stdio
-// MCP servers INSIDE an anti-pot task's sandbox (joined to its egress-locked gateway
-// netns). Empty (default) = containment off = MCP runs on the host as before (zero
-// regression). The image must preinstall the MCP server(s): the egress-locked netns has
-// no npm/pip to fetch them. The task/LLM cannot set this — operator only.
+// settingAntiPotMCPImage names the MCP runtime image used to run stdio MCP servers INSIDE
+// an anti-pot task's sandbox (joined to its egress-locked gateway netns). It overrides the
+// built-in default (see mcpImage); the image must preinstall the MCP server(s), as the
+// egress-locked netns has no npm/pip to fetch them. The task/LLM cannot set this — operator
+// only.
 const settingAntiPotMCPImage = "antipot_mcp_image"
+
+// mcpImage returns the MCP runtime image for anti-pot sandboxed MCP: the operator setting
+// antipot_mcp_image if set, else env ANTIFOX_MCP_IMAGE, else the published default. Mirrors
+// sandboxImage() for the worker sandbox, so MCP isolation works out-of-box under anti-pot
+// (image auto-pulled) without manual configuration.
+func mcpImage(pg *db.DB) string {
+	if pg != nil {
+		if v, ok, _ := pg.GetSetting(settingAntiPotMCPImage); ok {
+			if v = strings.TrimSpace(v); v != "" {
+				return v
+			}
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("ANTIFOX_MCP_IMAGE")); v != "" {
+		return v
+	}
+	return "ghcr.io/antifox-ai/antifox-mcp:latest"
+}
 
 // connectMCPSandboxed launches a stdio MCP server as a one-shot container joined to the
 // task's gateway netns (egress L3-locked like the worker), via sb.MCPDockerArgs. Stdio is
@@ -70,12 +89,9 @@ func connectMCPForAgent(ctx context.Context, pg *db.DB, m *db.MCPServer) (mcpCli
 	if m.Transport == "stdio" && agent.AntiPotFrom(ctx) {
 		if sbIface, _, ok := agent.SandboxFrom(ctx); ok {
 			if ds, isDocker := sbIface.(*DockerSandbox); isDocker {
-				if img, found, _ := pg.GetSetting(settingAntiPotMCPImage); found {
-					if img = strings.TrimSpace(img); img != "" {
-						log.Printf("[mcp] %s 反pot 隔离启动（镜像 %s，入任务网关 netns）", m.Name, img)
-						return connectMCPSandboxed(ctx, m, ds, img)
-					}
-				}
+				img := mcpImage(pg) // has a published default → MCP isolation is out-of-box
+				log.Printf("[mcp] %s 反pot 隔离启动（镜像 %s，入任务网关 netns）", m.Name, img)
+				return connectMCPSandboxed(ctx, m, ds, img)
 			}
 		}
 	}
@@ -179,8 +195,8 @@ func (s *Server) mcpStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, map[string]any{
-		"servers":      stats,
-		"total_calls":  totalCalls,
+		"servers":       stats,
+		"total_calls":   totalCalls,
 		"enabled_count": enabled,
 		"total_count":   len(servers),
 	})

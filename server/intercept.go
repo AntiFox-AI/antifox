@@ -50,7 +50,7 @@ func (s *Server) approvePotDecision(ctx context.Context, taskID int64, input jso
 	cont := s.m.interceptor.HandleAsk(ctx, intercept.ConvIDFromContext(ctx), dec, "report_suspected_pot", input)
 	s.engine.finishPotAsk(id, cont) // 释放在途标记；继续挖→记住任务级决策
 	if !cont {
-		s.engine.Pause(id) // 放弃 = 暂停整个任务
+		s.pauseTask(id) // 放弃 = 暂停整个任务（落库，重启后仍保持暂停）
 	}
 	return cont
 }
