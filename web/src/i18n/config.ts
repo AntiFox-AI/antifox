@@ -11,6 +11,7 @@ export const LANGS = [
   { code: "en-US", label: "English" },
   { code: "ja-JP", label: "日本語" },
   { code: "ko-KR", label: "한국어" },
+  { code: "pt-BR", label: "Português" },
 ] as const;
 
 export type LangCode = (typeof LANGS)[number]["code"];
@@ -30,6 +31,7 @@ const loaders: Partial<Record<LangCode, () => Promise<{ default: Record<string, 
   "en-US": () => import("./locales/en-US.json"),
   "ja-JP": () => import("./locales/ja-JP.json"),
   "ko-KR": () => import("./locales/ko-KR.json"),
+  "pt-BR": () => import("./locales/pt-BR.json"),
 };
 
 const loaded = new Set<LangCode>([DEFAULT_LANG]);

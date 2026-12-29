@@ -8,7 +8,7 @@ From recon to report delivery — multi-agent, autonomous · fully observable ·
 
 **New in v2.3 · Honeypot Countermeasures**: counter-code can't get out, forged orders can't steer the agent · [watch the demo](#honeypot-countermeasures-v23)
 
-[中文](README.md) | English | [日本語](README.ja.md) | [한국어](README.ko.md)
+[中文](README.md) | English | [日本語](README.ja.md) | [한국어](README.ko.md) | [Português](README.pt.md)
 
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/AntiFox-AI/antifox?color=success)](https://github.com/AntiFox-AI/antifox/releases/latest)

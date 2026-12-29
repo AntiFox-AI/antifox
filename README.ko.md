@@ -6,7 +6,7 @@
 
 정보 수집부터 보고서 산출 및 전달까지, 멀티 에이전트가 자율적으로 수행 · 전 과정 시각화 · 사용자 개입 · 보고서 납품
 
-[中文](README.md) | [English](README.en.md) | [日本語](README.ja.md) | 한국어
+[中文](README.md) | [English](README.en.md) | [日本語](README.ja.md) | 한국어 | [Português](README.pt.md)
 
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/AntiFox-AI/antifox?color=success)](https://github.com/AntiFox-AI/antifox/releases/latest)
