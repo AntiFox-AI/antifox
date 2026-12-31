@@ -834,6 +834,7 @@ export interface KnowledgeDoc {
 export interface SandboxStatus {
   antipot: boolean; // task runs in anti-pot mode
   active: boolean; // a disposable sandbox container is currently up
+  starting?: boolean; // sandbox container is currently pulling image / starting
   sealed: boolean; // L3 egress firewall active
   image: string; // sandbox image
   container: string; // sandbox container name

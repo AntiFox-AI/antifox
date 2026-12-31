@@ -1658,7 +1658,9 @@
     "unnamed": "Unnamed task",
     "taskCol": "Task",
     "antipotLabel": "Honeypot Countermeasures",
-    "antipotHint": "Runs this task's tool commands in a disposable isolated container with egress limited to the authorized target, and flags suspected honeypots/decoys for your review. Enable when the target may be adversarial (a honeypot or counter-exploitation). Requires Docker."
+    "antipotHint": "Runs this task's tool commands in a disposable isolated container with egress limited to the authorized target, and flags suspected honeypots/decoys for your review. Enable when the target may be adversarial (a honeypot or counter-exploitation). Requires Docker.",
+    "antipotRunningHint": "Cannot toggle Honeypot Countermeasures while the task is running. Pause the task first to change it (takes effect on resume).",
+    "sandboxFailedToast": "Failed to start the isolated sandbox; task marked as failed. Check the session log for details."
   },
   "findings": {
     "stat": {
@@ -2002,7 +2004,11 @@
     "hostDetail": "Standard mode",
     "badgeHint": "Honeypot Countermeasures: tool commands run in an isolated container with egress locked to the authorized target",
     "mcpContained": "MCP tools · isolated container",
-    "mcpHost": "MCP tools · this host"
+    "mcpHost": "MCP tools · this host",
+    "unsealedTitle": "Isolated container not active",
+    "unsealedDetail": "Task is running without an active sandbox container. Pause and resume the task to recreate the isolated sandbox.",
+    "startingTitle": "Starting isolated sandbox",
+    "startingDetail": "Pulling image and initializing the disposable container; execution starts automatically once ready"
   },
   "potAlerts": {
     "readonlyTitle": "{{n}} suspected honeypot/decoy signal(s)",

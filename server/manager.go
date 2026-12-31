@@ -618,7 +618,7 @@ func (m *Manager) CreateTask(name, description, goal, egress string, llmProfileI
 // task's choice wins — intended for sequential task runs, not concurrent tasks on
 // different egress.
 func (m *Manager) applyTaskEgress(id string) {
-	if m.traffic == nil {
+	if m.traffic == nil || m.pg == nil {
 		return
 	}
 	target := m.GlobalProxy() // default: follow global
@@ -672,17 +672,19 @@ func (m *Manager) LoadExisting() []*Task {
 // timeout freezes while paused); the resulting deadline unix is returned (0 = 不限/未运行)
 // so the caller can refresh the engine's cached deadline before the task runs again.
 func (m *Manager) SetTaskPaused(id string, paused bool) (int64, error) {
-	n, err := strconv.ParseInt(id, 10, 64)
-	if err != nil {
-		return 0, err
-	}
-	dl, err := m.pg.SetPaused(n, paused)
-	if err != nil {
-		return 0, err
-	}
 	var dlUnix int64
-	if dl != nil {
-		dlUnix = dl.Unix()
+	if m.pg != nil {
+		n, err := strconv.ParseInt(id, 10, 64)
+		if err != nil {
+			return 0, err
+		}
+		dl, err := m.pg.SetPaused(n, paused)
+		if err != nil {
+			return 0, err
+		}
+		if dl != nil {
+			dlUnix = dl.Unix()
+		}
 	}
 	m.mu.Lock()
 	if t := m.tasks[id]; t != nil {
@@ -701,6 +703,37 @@ func (m *Manager) TaskStatus(id string) string {
 		return t.Status
 	}
 	return ""
+}
+
+// TaskPaused returns a task's current in-memory paused flag.
+func (m *Manager) TaskPaused(id string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if t := m.tasks[id]; t != nil {
+		return t.Paused
+	}
+	return false
+}
+
+// TaskAntiPot returns a task's current in-memory anti-pot flag.
+func (m *Manager) TaskAntiPot(id string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if t := m.tasks[id]; t != nil {
+		return t.AntiPot
+	}
+	return false
+}
+
+// TaskLLMProfileID returns a copy of a task's pinned LLM profile id (nil if unpinned).
+func (m *Manager) TaskLLMProfileID(id string) *int64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if t := m.tasks[id]; t != nil && t.LLMProfileID != nil {
+		v := *t.LLMProfileID
+		return &v
+	}
+	return nil
 }
 
 // StampTaskFirstRun stamps first_run_at + deadline_at on the first real run (idempotent
@@ -762,12 +795,14 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 // SetTaskStatus persists a task's lifecycle status (e.g. "done") and reflects it
 // on the in-memory handle so the derived DTO status shows it without a reload.
 func (m *Manager) SetTaskStatus(id, status string) error {
-	n, err := strconv.ParseInt(id, 10, 64)
-	if err != nil {
-		return err
-	}
-	if err := m.pg.SetStatus(n, status); err != nil {
-		return err
+	if m.pg != nil {
+		n, err := strconv.ParseInt(id, 10, 64)
+		if err != nil {
+			return err
+		}
+		if err := m.pg.SetStatus(n, status); err != nil {
+			return err
+		}
 	}
 	m.mu.Lock()
 	if t := m.tasks[id]; t != nil {
@@ -811,12 +846,14 @@ func (m *Manager) ReactivateTask(id string) error {
 
 // UpdateTask edits a task's user-editable fields on PG + the in-memory handle.
 func (m *Manager) UpdateTask(id, name, description, goal, egress string, timeoutSeconds int, llmProfileID *int64, antipot bool) error {
-	n, err := strconv.ParseInt(id, 10, 64)
-	if err != nil {
-		return err
-	}
-	if err := m.pg.UpdateTask(n, name, description, goal, egress, timeoutSeconds, llmProfileID, antipot); err != nil {
-		return err
+	if m.pg != nil {
+		n, err := strconv.ParseInt(id, 10, 64)
+		if err != nil {
+			return err
+		}
+		if err := m.pg.UpdateTask(n, name, description, goal, egress, timeoutSeconds, llmProfileID, antipot); err != nil {
+			return err
+		}
 	}
 	m.mu.Lock()
 	active := m.active == id
@@ -828,6 +865,7 @@ func (m *Manager) UpdateTask(id, name, description, goal, egress string, timeout
 		t.AntiPot = antipot
 	}
 	m.mu.Unlock()
+	m.invalidateEgressCache() // 编辑目标/反pot 状态后立即刷新出口白名单缓存
 	if active {
 		m.applyTaskEgress(id) // 编辑了当前任务的出口选择 → 立即生效
 	}

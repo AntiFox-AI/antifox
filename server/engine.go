@@ -67,8 +67,12 @@ type Engine struct {
 
 	// 反pot: per-task disposable Docker sandbox (taskID -> *DockerSandbox). Created on
 	// Run for anti-pot tasks, injected into worker.Execute via ctx, destroyed on
-	// terminal/rerun/delete ("跑完即销毁").
-	sandboxes sync.Map
+	// terminal/rerun/delete ("跑完即销毁"). sandboxLocks serializes per-task creation/reaping
+	// (taskID -> *sync.Mutex) so slow Docker/DNS I/O on one task never blocks another,
+	// and sandboxStarting tracks in-flight container startup/image pulls for UI status.
+	sandboxLocks    sync.Map
+	sandboxStarting sync.Map
+	sandboxes       sync.Map
 
 	// 反pot HITL: per-task "人工已裁决继续挖" flag (taskID string -> true). Set when the
 	// first suspected-honeypot approval is answered 继续挖, so later pots this task only
@@ -440,7 +444,7 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 	// 终态任务无事可做：绝不为 done/timeout/failed 的任务起循环或(反pot)拉沙箱。
 	// 开机会 Run 恢复"活跃任务"——若它恰是终态反pot 任务，不设此卫则每次重启都泄漏
 	// 一个永不使用的 Kali 沙箱+网关容器。续跑(Rerun)在调 Run 前已把状态重置为非终态，不受影响。
-	if isTerminalStatus(t.Status) {
+	if isTerminalStatus(e.m.TaskStatus(t.ID)) {
 		return
 	}
 	if _, loaded := e.started.LoadOrStore(t.ID, true); loaded {
@@ -490,7 +494,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			// terminal task (goals all met → done, or failed): the run is over. A
 			// resume/nudge — e.g. auto-resume of the active task on restart — must NOT
 			// re-plan (it would burn an LLM round and re-confirm a settled result).
-			if isTerminalStatus(t.Status) {
+			if isTerminalStatus(e.m.TaskStatus(t.ID)) {
 				continue
 			}
 			// 任务级超时收尾中:丢弃普通唤醒——worker 收尾写回、Resume 的 Notify 都不再
@@ -498,12 +502,36 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			if e.isSettling(t.ID) {
 				continue
 			}
+			antiPot := e.m.TaskAntiPot(t.ID)
+			var sb *DockerSandbox
+			if antiPot {
+				sb = e.sandboxFor(t.ID)
+				if sb == nil {
+					// 兜底守卫：反pot 任务（例如创建后未配置 LLM 时改开反pot）绝不在无沙箱状态下执行；
+					// 先于 stampFirstRun，避免沙箱创建失败前提前盖章计时。
+					if err := e.ensureSandbox(ctx, t); err != nil {
+						e.failAntiPotSandbox(t, err)
+						continue
+					}
+					// 沙箱启动耗时期间任务可能被暂停/终态/进入收尾或关闭反pot，继续前复核状态。
+					if e.IsPaused(t.ID) || isTerminalStatus(e.m.TaskStatus(t.ID)) || e.isSettling(t.ID) {
+						continue
+					}
+					antiPot = e.m.TaskAntiPot(t.ID)
+					if antiPot {
+						sb = e.sandboxFor(t.ID)
+						if sb == nil {
+							continue
+						}
+					}
+				}
+			}
 			e.stampFirstRun(t) // 首次真正规划 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
 			e.touch(t.ID)
 			emit := func(r db.Activity) { e.emitActivity(t, r) }
 			ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
-			ectx = agent.WithAntiPot(ectx, t.AntiPot)                 // 反pot: planner 注入反欺骗提示词
-			if sb := e.sandboxFor(t.ID); sb != nil {                  // 反pot: planner 的 Bash（开局轻量探测）也进同一个一次性沙箱，
+			ectx = agent.WithAntiPot(ectx, antiPot)                   // 反pot: planner 注入反欺骗提示词
+			if antiPot && sb != nil {                                 // 反pot: planner 的 Bash（开局轻量探测）也进同一个一次性沙箱，
 				ectx = agent.WithSandbox(ectx, sb, sb.WorkDir()) // 不在宿主机执行——与 worker 一致
 			}
 			log.Printf("[planner] task %s 规划中…", t.ID)
@@ -596,10 +624,33 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 			emit(a)
 		}
 		workCtx = intercept.WithTaskContext(workCtx, t.ID, fmt.Sprintf("%s · #%d", name, iid), taskEmit)
-		if sb := e.sandboxFor(t.ID); sb != nil { // 反pot: 命令执行路由进一次性沙箱
-			workCtx = agent.WithSandbox(workCtx, sb, sb.WorkDir())
+		antiPot := e.m.TaskAntiPot(t.ID)
+		if antiPot {
+			sb := e.sandboxFor(t.ID)
+			if sb == nil {
+				// 兜底守卫：反pot 任务绝不在无沙箱状态下执行 worker 命令。
+				if err := e.ensureSandbox(ctx, t); err != nil {
+					e.unregisterWork(intent.ID)
+					_ = t.Store.SetIntentState(intent.ID, "open")
+					e.failAntiPotSandbox(t, err)
+					if sleepCtx(ctx, 1000*time.Millisecond) {
+						return
+					}
+					continue
+				}
+				sb = e.sandboxFor(t.ID)
+				if sb == nil {
+					e.unregisterWork(intent.ID)
+					_ = t.Store.SetIntentState(intent.ID, "open")
+					if sleepCtx(ctx, 1000*time.Millisecond) {
+						return
+					}
+					continue
+				}
+			}
+			workCtx = agent.WithSandbox(workCtx, sb, sb.WorkDir()) // 反pot: 命令执行路由进一次性沙箱
 		}
-		workCtx = agent.WithAntiPot(workCtx, t.AntiPot) // 反pot: worker 注入反欺骗提示词
+		workCtx = agent.WithAntiPot(workCtx, antiPot) // 反pot: worker 注入反欺骗提示词
 		hooks := steerHooks{inner: t.Guard.Hooks(), drain: func() (string, bool) { return e.drainSteer(iid) }}
 		wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 		e.incInflight(t.ID) // 计入在跑,供收尾时序 drain 等待

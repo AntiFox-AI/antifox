@@ -85,8 +85,8 @@ function TaskDetailInner() {
     return () => { alive = false; clearInterval(t); };
   }, [id]);
 
-  const load = React.useCallback(() => {
-    Promise.all([
+  const load = React.useCallback((): Promise<Task | null> => {
+    return Promise.all([
       api.tasks(),
       api.stats(id).catch(() => null),
     ])
@@ -102,11 +102,16 @@ function TaskDetailInner() {
         }
         setTask(base);
         setPaused(at?.paused ?? base?.paused ?? false);
+        return base;
       })
-      .catch(() => {})
+      .catch(() => null)
       .finally(() => setLoaded(true));
   }, [id]);
-  React.useEffect(() => { load(); }, [load]);
+  React.useEffect(() => {
+    load();
+    const timer = setInterval(load, 3000);
+    return () => clearInterval(timer);
+  }, [load]);
 
   // load LLM profiles once for the edit dialog's profile picker.
   React.useEffect(() => {
@@ -116,9 +121,15 @@ function TaskDetailInner() {
   async function togglePause() {
     const next = !paused;
     try {
-      await api.controlTask(id, next ? "pause" : "resume");
-      setPaused(next);
-      toast.success(next ? tr("taskDetail.toast.paused") : tr("taskDetail.toast.resumed"));
+      const res = await api.controlTask(id, next ? "pause" : "resume");
+      if (!next && res.status === "failed") {
+        setPaused(false);
+        toast.error(tr("tasks.sandboxFailedToast"));
+      } else {
+        setPaused(next);
+        toast.success(next ? tr("taskDetail.toast.paused") : tr("taskDetail.toast.resumed"));
+      }
+      await load();
     } catch (e) {
       toast.error(tr("taskDetail.toast.opFailed", { msg: (e as Error).message }));
     }
@@ -126,17 +137,23 @@ function TaskDetailInner() {
 
   async function rerun() {
     try {
-      await api.controlTask(id, "rerun");
+      const res = await api.controlTask(id, "rerun");
       setPaused(false);
-      toast.success(tr("taskDetail.toast.rerun"));
-      load();
+      if (res.status === "failed") {
+        toast.error(tr("tasks.sandboxFailedToast"));
+      } else {
+        toast.success(tr("taskDetail.toast.rerun"));
+      }
+      await load();
     } catch (e) {
       toast.error(tr("taskDetail.toast.opFailed", { msg: (e as Error).message }));
     }
   }
 
-  function openEdit() {
-    if (task) setForm(taskFormFromTask(task));
+  async function openEdit() {
+    const latest = await load();
+    const src = latest ?? task;
+    if (src) setForm(taskFormFromTask(src));
     setEditOpen(true);
   }
 
@@ -183,6 +200,8 @@ function TaskDetailInner() {
   // 停机态 = 终态(done/failed/timeout) 或 stalled → 可「继续运行」。
   const terminal = ["done", "failed", "timeout"].includes(task.status);
   const stopped = terminal || !!task.stalled || task.engine_mode === "stalled";
+  const effectiveStatus = paused && !terminal ? "paused" : task.status;
+  const isRunning = effectiveStatus === "running";
 
   return (
     <Tabs
@@ -251,7 +270,7 @@ function TaskDetailInner() {
       {/* Tab content */}
       <div className="flex-1 p-4 lg:p-6">
         <TabsContent value="sessions" className="mt-0">
-          <SessionsTab taskId={id} />
+          <SessionsTab taskId={id} taskStatus={effectiveStatus} />
         </TabsContent>
         <TabsContent value="overview" className="mt-0">
           <OverviewTab taskId={id} />
@@ -289,6 +308,7 @@ function TaskDetailInner() {
             onChange={patchForm}
             profiles={profiles}
             showGoalHint
+            antipotDisabled={isRunning}
           />
           <DialogFooter>
             <Button variant="outline" onClick={() => setEditOpen(false)}>

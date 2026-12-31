@@ -133,6 +133,11 @@ export default function TasksPage() {
   const [open, setOpen] = React.useState(false); // create dialog
   const [draftId, setDraftId] = React.useState(""); // 项目知识暂存 key（新建任务上传后得到）
   const [editing, setEditing] = React.useState<Task | null>(null); // edit dialog target
+  const editingTask = React.useMemo(
+    () => (editing ? (tasks.find((item) => item.id === editing.id) ?? editing) : null),
+    [editing, tasks],
+  );
+  const editingRunning = editingTask?.status === "running" && !editingTask?.paused;
   const [query, setQuery] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState<TaskStatus | "all">("all");
   const [page, setPage] = React.useState(1);
@@ -236,14 +241,18 @@ export default function TasksPage() {
 
   async function control(id: string, action: "pause" | "resume" | "rerun") {
     try {
-      await api.controlTask(id, action);
-      toast.success(
-        action === "rerun"
-          ? t("tasks.rerunToast")
-          : action === "pause"
-            ? t("tasks.pauseToast")
-            : t("tasks.resumeToast"),
-      );
+      const res = await api.controlTask(id, action);
+      if (action !== "pause" && res.status === "failed") {
+        toast.error(t("tasks.sandboxFailedToast"));
+      } else {
+        toast.success(
+          action === "rerun"
+            ? t("tasks.rerunToast")
+            : action === "pause"
+              ? t("tasks.pauseToast")
+              : t("tasks.resumeToast"),
+        );
+      }
       load();
     } catch (e) {
       toast.error(t("tasks.opFailed", { msg: (e as Error).message }));
@@ -515,6 +524,7 @@ export default function TasksPage() {
               onChange={patchForm}
               profiles={profiles}
               showGoalHint
+              antipotDisabled={editingRunning}
             />
           </div>
           <SheetFooter className="flex-row justify-end border-t">

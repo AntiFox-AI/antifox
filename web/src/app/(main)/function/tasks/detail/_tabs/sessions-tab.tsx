@@ -38,6 +38,7 @@ import type {
   Session,
   SessionStatus,
   TaskNode,
+  TaskStatus,
   TokenTotal,
 } from "@/lib/types";
 
@@ -194,7 +195,7 @@ function SessionItem({
   );
 }
 
-export function SessionsTab({ taskId }: { taskId: string }) {
+export function SessionsTab({ taskId, taskStatus }: { taskId: string; taskStatus?: TaskStatus }) {
   const { t } = useTranslation();
   const [activeId, setActiveId] = React.useState(MAIN_ID);
   // Live activity stream — the primary data for this tab.
@@ -657,7 +658,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
           </div>
         </div>
         {/* Where the worker executes — isolated sandbox (anti-pot) vs host (normal). */}
-        <SandboxStatusBar taskId={taskId} className="mx-4 mt-2" />
+        <SandboxStatusBar taskId={taskId} taskStatus={taskStatus} className="mx-4 mt-2" />
         {/* Anti-pot cognitive layer: honeypots/decoys the agents识破 (report_suspected_pot),
             with a 收手 action — non-blocking (agent keeps testing by default). */}
         <PotAlertsPanel taskId={taskId} className="mx-4 mt-2" />
