@@ -92,6 +92,10 @@ type Engine struct {
 	inflight     sync.Map // taskID -> *int64, 在跑的 planner.Plan + worker.Execute 计数(用于 drain)
 	coordStarted sync.Map // taskID -> bool, deadline 协调器是否已启动(Run/reload 去重)
 
+	// 主动防停摆唤醒（server/wakeup.go）：指数退避 + 连续无进展熔断状态与待消费唤醒标记。
+	wakeupStates sync.Map // taskID -> *wakeupState
+	pendingWake  sync.Map // taskID -> agent.IdleWakeup
+
 	// resolve, if set, returns a task's dedicated planner/worker when it pins a
 	// specific LLM profile (nil,nil = use the global active pair). Set once at startup.
 	resolve func(t *Task) (*agent.Planner, *agent.Worker)
@@ -127,6 +131,7 @@ func (e *Engine) cancelExec(taskID string) {
 // it gets a fresh (uncancelled) context.
 func (e *Engine) Resume(t *Task) {
 	e.paused.Delete(t.ID)
+	e.ResetWakeup(t.ID)
 	t.Notify()
 }
 
@@ -191,6 +196,7 @@ func (e *Engine) Rerun(ctx context.Context, t *Task) {
 		return
 	}
 	e.Run(ctx, t)                      // start loops if not yet running this session; else nudge
+	e.ResetWakeup(t.ID)                // 续跑重置主动防停摆退避与熔断状态
 	e.startDeadlineCoordinator(ctx, t) // re-arm timeout timer (dedup-safe via coordStarted)
 	t.Notify()
 }
@@ -460,6 +466,7 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 	}
 	e.touch(t.ID)
 	go e.plannerLoop(ctx, t)
+	go e.wakeupLoop(ctx, t) // 主动防停摆唤醒守护（指数退避 + 无进展熔断）
 	workers := e.m.Workers()
 	for i := 0; i < workers; i++ {
 		go e.workerLoop(ctx, t, fmt.Sprintf("work#%d", i+1))
@@ -534,11 +541,19 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			if antiPot && sb != nil {                                 // 反pot: planner 的 Bash（开局轻量探测）也进同一个一次性沙箱，
 				ectx = agent.WithSandbox(ectx, sb, sb.WorkDir()) // 不在宿主机执行——与 worker 一致
 			}
+			roundSummary := fmt.Sprintf("第 %d 轮规划", e.nextPlannerRound(t.ID))
+			if v, ok := e.pendingWake.LoadAndDelete(t.ID); ok {
+				if w, ok := v.(agent.IdleWakeup); ok && w.Attempt > 0 {
+					ectx = agent.WithIdleWakeup(ectx, w.Attempt, w.MaxAttempts, w.IdleFor)
+					roundSummary = fmt.Sprintf("%s（主动防停摆唤醒 %d/%d，已空闲 %s）",
+						roundSummary, w.Attempt, w.MaxAttempts, w.IdleFor.Round(time.Second))
+				}
+			}
 			log.Printf("[planner] task %s 规划中…", t.ID)
 			// round marker: each Plan() is one planner round; emit a boundary so the
 			// UI can separate rounds in the transcript (kind='round').
 			e.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
-				Summary: fmt.Sprintf("第 %d 轮规划", e.nextPlannerRound(t.ID))})
+				Summary: roundSummary})
 			// which intents' completion triggered this round (may be several — debounce
 			// coalesces a burst; empty for non-completion wakes like a new hint).
 			doneIntents := t.drainDone()
