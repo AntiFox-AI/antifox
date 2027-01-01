@@ -112,41 +112,93 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 			yield(StreamEvent{}, err)
 			return
 		}
-		resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/v1/messages", body, func(r *http.Request) {
-			r.Header.Set("content-type", "application/json")
-			r.Header.Set("x-api-key", p.cfg.APIKey)
-			r.Header.Set("anthropic-version", p.cfg.APIVersion)
-			r.Header.Set("accept", "text/event-stream")
-		}, "anthropic")
-		if err != nil {
-			yield(StreamEvent{}, err)
+		for attempt := 0; ; attempt++ {
+			resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/v1/messages", body, func(r *http.Request) {
+				r.Header.Set("content-type", "application/json")
+				r.Header.Set("x-api-key", p.cfg.APIKey)
+				r.Header.Set("anthropic-version", p.cfg.APIVersion)
+				r.Header.Set("accept", "text/event-stream")
+			}, "anthropic")
+			if err != nil {
+				yield(StreamEvent{}, err)
+				return
+			}
+			scan := newSSEScanner(resp.Body)
+			emitted := false
+			consumerStopped := false
+			var stopReason string
+			var streamErr error
+			var pendingMeta []StreamEvent
+			for {
+				_, data, serr := scan.next()
+				if serr == io.EOF {
+					break
+				}
+				if serr != nil {
+					streamErr = serr
+					break
+				}
+				if data == "" {
+					continue
+				}
+				ev, ok, perr := parseAnthropicFrame(data)
+				if perr != nil {
+					streamErr = perr
+					break
+				}
+				if !ok {
+					continue
+				}
+				if ev.Type == SEMessageDelta && ev.StopReason != "" {
+					stopReason = ev.StopReason
+				}
+				// Buffer leading metadata frames until real content arrives so a
+				// completely empty completion (0 content blocks) can be cleanly
+				// retried without leaking duplicate usage/stop events downstream.
+				if !emitted && (ev.Type == SEMessageStart || ev.Type == SEMessageDelta || ev.Type == SEMessageStop) {
+					pendingMeta = append(pendingMeta, ev)
+					continue
+				}
+				if !emitted {
+					emitted = true
+					for _, mev := range pendingMeta {
+						if !yield(mev, nil) {
+							consumerStopped = true
+							break
+						}
+					}
+					pendingMeta = nil
+					if consumerStopped {
+						break
+					}
+				}
+				if !yield(ev, nil) {
+					consumerStopped = true
+					break
+				}
+			}
+			resp.Body.Close()
+
+			if consumerStopped {
+				return
+			}
+			if streamErr != nil {
+				yield(StreamEvent{}, streamErr)
+				return
+			}
+			if !emitted && isEmptyResponseRetryable(stopReason) && attempt < emptyResponseRetries {
+				if !backoffSleep(ctx, attempt) {
+					yield(StreamEvent{}, ctx.Err())
+					return
+				}
+				continue
+			}
+			for _, mev := range pendingMeta {
+				if !yield(mev, nil) {
+					return
+				}
+			}
 			return
-		}
-		defer resp.Body.Close()
-		scan := newSSEScanner(resp.Body)
-		for {
-			_, data, serr := scan.next()
-			if serr == io.EOF {
-				return
-			}
-			if serr != nil {
-				yield(StreamEvent{}, serr)
-				return
-			}
-			if data == "" {
-				continue
-			}
-			ev, ok, perr := parseAnthropicFrame(data)
-			if perr != nil {
-				yield(StreamEvent{}, perr)
-				return
-			}
-			if !ok {
-				continue
-			}
-			if !yield(ev, nil) {
-				return
-			}
 		}
 	}
 }

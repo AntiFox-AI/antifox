@@ -243,6 +243,7 @@ type loop struct {
 	// recovery / continuation state
 	maxOutputTokensOverride      int
 	maxOutputTokensRecoveryCount int
+	emptyResponseRecoveryCount   int
 	hasAttemptedReactiveCompact  bool
 	stopHookActive               bool
 	budget                       budgetTracker
@@ -255,6 +256,7 @@ const (
 	budgetDiminishingThreshold   = 500
 	escalatedMaxTokens           = 64000
 	maxOutputTokensRecoveryLimit = 3
+	emptyResponseRecoveryLimit   = 2
 	// maxLoopIterations is a defensive backstop; turnCount counts only tool-turns,
 	// so this only guards against a pathological recovery/continuation loop.
 	maxLoopIterations = 10000
@@ -455,6 +457,24 @@ func (l *loop) run() {
 				l.finish(l.settleReason, nil, asst.Text())
 				return
 			}
+			// Thinking-only or completely empty assistant turn (no tool calls and
+			// no visible text, outside max_tokens which has its own recovery):
+			// reasoning models occasionally terminate right after a thinking block
+			// without emitting a tool call or summary. Nudge up to 2 times so the
+			// model completes its action instead of silently stalling the run.
+			if stopReason != "max_tokens" && strings.TrimSpace(asst.Text()) == "" {
+				if l.emptyResponseRecoveryCount < emptyResponseRecoveryLimit {
+					nudge := llm.UserText(
+						"Your previous turn produced no visible text or tool calls (stopped after thinking or empty output). Continue now: invoke the required tools or provide your concise final summary.")
+					l.messages = append(l.messages, nudge)
+					l.record(nudge, llm.Usage{})
+					l.emptyResponseRecoveryCount++
+					l.lastContinue = ContinueEmptyResponseRecovery
+					continue
+				}
+			} else {
+				l.emptyResponseRecoveryCount = 0
+			}
 			// Stop hooks: hard terminate, or force continue with injected errors.
 			// stopHookActive prevents an always-blocking hook from looping forever
 			// without an intervening tool-turn.
@@ -512,7 +532,8 @@ func (l *loop) run() {
 		}
 
 		// next_turn: only tool-turns advance turnCount.
-		l.stopHookActive = false // a real turn happened; stop hooks may fire fresh
+		l.stopHookActive = false        // a real turn happened; stop hooks may fire fresh
+		l.emptyResponseRecoveryCount = 0 // a real turn happened; empty-turn recovery resets
 		if l.settling {
 			// wrap-up phase: bounded by its own small turn budget. When spent, finish
 			// with the original budget reason (not "completed").
