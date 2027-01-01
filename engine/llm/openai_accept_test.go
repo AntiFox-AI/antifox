@@ -47,3 +47,37 @@ func TestOpenAIStreamAcceptHeader(t *testing.T) {
 		t.Fatalf("Accept = %q, want both text/event-stream and application/json", gotAccept)
 	}
 }
+
+// TestOpenAIStreamErrorFrame verifies that an HTTP 200 SSE frame carrying an
+// OpenAI JSON error object is surfaced as an error (triggering failover/visibility)
+// instead of being silently dropped as an empty completion.
+func TestOpenAIStreamErrorFrame(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(`data: {"error":{"code":"cyber_policy","message":"blocked by policy"}}` + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	p, err := NewProvider(Config{Format: FormatOpenAI, BaseURL: srv.URL, APIKey: "test-key", Model: "test-model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var gotErr error
+	for _, serr := range p.Stream(context.Background(), CompletionRequest{
+		Messages:  []Message{{Role: RoleUser, Content: []ContentBlock{{Type: BlockText, Text: "ping"}}}},
+		MaxTokens: 8,
+	}) {
+		if serr != nil {
+			gotErr = serr
+			break
+		}
+	}
+	if gotErr == nil {
+		t.Fatal("expected stream error for HTTP 200 SSE error frame, got nil")
+	}
+	if !strings.Contains(gotErr.Error(), "cyber_policy") || !strings.Contains(gotErr.Error(), "blocked by policy") {
+		t.Fatalf("unexpected error: %v", gotErr)
+	}
+}
