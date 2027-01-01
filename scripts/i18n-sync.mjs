@@ -23,6 +23,7 @@ const LANG_NAME = {
   "en-US": "English",
   "ja-JP": "Japanese (日本語)",
   "ko-KR": "Korean (한국어)",
+  "pt-BR": "Brazilian Portuguese (português do Brasil)",
 };
 
 const args = process.argv.slice(2);

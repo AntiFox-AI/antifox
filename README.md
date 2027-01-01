@@ -8,7 +8,7 @@
 
 **v2.3 新增 · 蜜罐对抗**：反制代码出不了网，伪造的指令进不了决策 · [查看演示](#蜜罐对抗v23)
 
-中文 | [English](README.en.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
+中文 | [English](README.en.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Português](README.pt.md)
 
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/AntiFox-AI/antifox?color=success)](https://github.com/AntiFox-AI/antifox/releases/latest)
