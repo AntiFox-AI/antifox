@@ -57,6 +57,7 @@ const (
 	ContinueReactiveCompactRetry    ContinueReason = "reactive_compact_retry"
 	ContinueMaxOutputTokensEscalate ContinueReason = "max_output_tokens_escalate"
 	ContinueMaxOutputTokensRecovery ContinueReason = "max_output_tokens_recovery"
+	ContinueEmptyResponseRecovery   ContinueReason = "empty_response_recovery"
 	ContinueStopHookBlocking        ContinueReason = "stop_hook_blocking"
 	ContinueTokenBudget             ContinueReason = "token_budget_continuation"
 	ContinueTaskNotification        ContinueReason = "task_notification"

@@ -284,6 +284,15 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 的 user 输入只留指令 + 跨唤醒待办（todo 是模型自己的规划便签，可再生，放 user 即可）。
 	input := "图发生了变化，请规划下一步：读取上方 system 里的态势，判定目标。**本轮若无未被覆盖的新方向，直接结束即可（生成 0 个意图是正常且常见的，尤其刚派完意图在等 worker 产出时）。绝不要为了“结束本轮”去调 goal_met——goal_met 会【立即结束整个任务】，只在你确认目标已【真正达成】（已拿到目标成果/已确认目标漏洞）时才调；未达成就用 prove_goal 逐个标记、或什么都不调直接结束。**" +
 		renderPlannerTodos(opts.Todos.List())
+	if w, ok := idleWakeupFrom(ctx); ok {
+		input += fmt.Sprintf(
+			"\n\n【主动防停摆唤醒（第 %d/%d 次，任务已空闲 %s，当前 open=0、running=0，无任何在跑 worker）】"+
+				"当前已无任何执行中的工作，请重新审视全部资产、已阻塞/耗尽意图、未达成目标与已有事实："+
+				"若存在尚未覆盖的攻击面、可换路径/换思路突破的阻塞点或前置条件已变化的方向，请立刻通过 add_intent 派发新意图推进；"+
+				"若所有可行方向均已彻底穷尽且确实无法继续，请简洁说明停摆原因后结束本轮（切勿为结束而误调 goal_met）。",
+			w.Attempt, w.MaxAttempts, w.IdleFor.Round(time.Second),
+		)
+	}
 	// 有 deadline 夹逼时加硬 ctx 兜底(软预算 + grace),防单轮卡死绕过轮边界软超时。
 	runCtx := ctx
 	if maxDur > 0 {

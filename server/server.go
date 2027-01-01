@@ -2292,6 +2292,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "user", Summary: req.Message})
 	// 兜底拉起引擎:若该任务非终态、未暂停但尚未启动 engine 循环(如重启后未点过 setActive),
 	// 在主 Agent 对话开始前拉起 planner/worker 循环,防止主 Agent 写入的 open 意图无人领取。
+	s.engine.ResetWakeup(t.ID)
 	if !isTerminalStatus(t.Status) && !t.Paused && !s.engine.IsPaused(t.ID) && !s.engine.Started(t.ID) {
 		s.engine.Run(s.ctx, t)
 	}
