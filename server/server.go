@@ -107,6 +107,11 @@ type Server struct {
 	// pool. Outlives any single Pool instance so rebuilding the pool never forgets which
 	// backends are broken; mirrors cooling-off windows to PG so they survive a restart.
 	llmHealth *llmpool.Registry
+
+	// taskLocks serializes per-task lifecycle mutations (editTask, pauseTask, resumeTask,
+	// rerun, deleteTask) keyed by taskID -> *sync.Mutex, eliminating TOCTOU races between
+	// editing antipot and concurrently resuming/rerunning the same task.
+	taskLocks sync.Map
 }
 
 // profBundle is a planner/worker pair built from one LLM profile.
@@ -901,6 +906,41 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, out)
 }
 
+// taskLock returns the per-task lifecycle mutex for id.
+func (s *Server) taskLock(id string) *sync.Mutex {
+	v, _ := s.taskLocks.LoadOrStore(id, &sync.Mutex{})
+	return v.(*sync.Mutex)
+}
+
+// taskReady reports whether a task has a usable LLM provider — either the global
+// active engine pair or a valid pinned LLM profile on the task itself.
+func (s *Server) taskReady(t *Task) bool {
+	if s.engine.Ready() {
+		return true
+	}
+	if pid := s.m.TaskLLMProfileID(t.ID); pid != nil && s.m.pg != nil {
+		_, ok := s.loadProfileConfig(*pid)
+		return ok
+	}
+	return false
+}
+
+// taskStatus derives a task's effective lifecycle status (terminal > paused > running > created),
+// shared by listTasks, editTask, and orchestration tools so API guards and UI status stay in lockstep.
+func (s *Server) taskStatus(t *Task) string {
+	status := s.m.TaskStatus(t.ID)
+	switch {
+	case isTerminalStatus(status): // 持久化终态优先（done/failed/timeout）
+		return status
+	case s.m.TaskPaused(t.ID) || s.engine.IsPaused(t.ID):
+		return "paused"
+	case s.taskReady(t) && s.engine.Started(t.ID):
+		return "running"
+	default:
+		return "created"
+	}
+}
+
 func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	active := ""
 	if t := s.m.ActiveTask(); t != nil {
@@ -912,15 +952,7 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	goalCounts, _ := s.m.PG().GoalCountsAll() // goal progress per exploration, one query
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
-		status := "created"
-		switch {
-		case isTerminalStatus(t.Status): // 持久化终态优先（done/failed/timeout）
-			status = t.Status
-		case t.Paused || s.engine.IsPaused(t.ID):
-			status = "paused"
-		case s.engine.Ready() && s.engine.Started(t.ID):
-			status = "running"
-		}
+		status := s.taskStatus(t)
 		dto := taskDTO(t, status)
 		dto.Tokens = tokenTotalDTO(toks[t.ExpID])
 		// prefer the live in-memory heartbeat (fresher) and fall back to the
@@ -964,12 +996,14 @@ type editTaskReq struct {
 	TimeoutSeconds int    `json:"timeout_seconds"`
 	LLMProfileID   *int64 `json:"llm_profile_id,omitempty"`
 	Egress         string `json:"egress"`
-	AntiPot        bool   `json:"antipot"`
+	AntiPot        *bool  `json:"antipot,omitempty"`
 }
 
 // editTask edits a task's fields in place (免删重建). name/timeout/LLM take effect
 // immediately; a changed goal/description steers subsequent planning (no auto
-// re-decompose — pair with 继续运行 to act on a new goal).
+// re-decompose — pair with 继续运行 to act on a new goal). Toggling antipot while
+// running is rejected so the UI never displays a locked badge while commands keep
+// executing unsealed on the host; pause first so resume can reconcile the sandbox.
 func (s *Server) editTask(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
@@ -991,9 +1025,25 @@ func (s *Server) editTask(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.m.UpdateTask(t.ID, strings.TrimSpace(req.Name), req.Description, req.Goal, strings.TrimSpace(req.Egress), req.TimeoutSeconds, req.LLMProfileID, req.AntiPot); err != nil {
+	lk := s.taskLock(t.ID)
+	lk.Lock()
+	defer lk.Unlock()
+	curAntiPot := s.m.TaskAntiPot(t.ID)
+	nextAntiPot := curAntiPot
+	if req.AntiPot != nil {
+		nextAntiPot = *req.AntiPot
+	}
+	if nextAntiPot != curAntiPot && s.taskStatus(t) == "running" {
+		writeErr(w, 400, "任务运行中无法切换蜜罐对抗模式，请先暂停任务后再修改")
+		return
+	}
+	if err := s.m.UpdateTask(t.ID, strings.TrimSpace(req.Name), req.Description, req.Goal, strings.TrimSpace(req.Egress), req.TimeoutSeconds, req.LLMProfileID, nextAntiPot); err != nil {
 		writeErr(w, 500, err.Error())
 		return
+	}
+	if curAntiPot && !nextAntiPot {
+		// 非运行状态下关闭蜜罐对抗：立即销毁残留的一次性沙箱容器，避免僵尸容器滞留。
+		s.engine.reapSandbox(t.ID)
 	}
 	log.Printf("[task] #%s 已编辑", t.ID)
 	writeJSON(w, 200, map[string]any{"id": t.ID, "ok": true})
@@ -1016,29 +1066,45 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	case "pause":
 		s.pauseTask(t.ID)
 	case "resume":
+		lk := s.taskLock(t.ID)
+		lk.Lock()
 		// 终态任务(done/timeout/failed…)单纯 un-pause 不会重新规划——plannerLoop 对终态直接跳过，
 		// resume 却返回"假成功"(paused:false)让 UI 以为已恢复，实则任务永不续跑。终态时按 rerun 语义
 		// 重激活(重置状态为 running + 清 first_run_at/deadline)，使"恢复"对任何状态都能真正续跑。
-		if isTerminalStatus(t.Status) {
+		if isTerminalStatus(s.m.TaskStatus(t.ID)) {
 			if err := s.m.ReactivateTask(t.ID); err != nil {
+				lk.Unlock()
 				writeErr(w, 500, "reactivate: "+err.Error())
 				return
 			}
 			s.engine.Rerun(s.ctx, t)
-			log.Printf("[task] #%s 恢复(终态→重激活续跑)", t.ID)
-			writeJSON(w, 200, map[string]any{"id": t.ID, "paused": false, "status": "running"})
+			st := s.m.TaskStatus(t.ID)
+			lk.Unlock()
+			log.Printf("[task] #%s 恢复(终态→重激活续跑, status=%s)", t.ID, st)
+			writeJSON(w, 200, map[string]any{"id": t.ID, "paused": false, "status": st})
 			return
 		}
-		s.resumeTask(t)
+		okResume := s.resumeTaskLocked(t)
+		st := s.m.TaskStatus(t.ID)
+		lk.Unlock()
+		if !okResume {
+			writeJSON(w, 200, map[string]any{"id": t.ID, "paused": false, "status": st})
+			return
+		}
 	case "rerun":
+		lk := s.taskLock(t.ID)
+		lk.Lock()
 		// 继续运行：把停下/结束的任务重激活(重置非终态+清运行时钟)，保留探索图，续跑。
 		if err := s.m.ReactivateTask(t.ID); err != nil {
+			lk.Unlock()
 			writeErr(w, 500, "reactivate: "+err.Error())
 			return
 		}
 		s.engine.Rerun(s.ctx, t)
-		log.Printf("[task] #%s 继续运行(重跑)", t.ID)
-		writeJSON(w, 200, map[string]any{"id": t.ID, "paused": false, "status": "running"})
+		st := s.m.TaskStatus(t.ID)
+		lk.Unlock()
+		log.Printf("[task] #%s 继续运行(重跑, status=%s)", t.ID, st)
+		writeJSON(w, 200, map[string]any{"id": t.ID, "paused": false, "status": st})
 		return
 	default:
 		writeErr(w, 400, "action must be pause|resume|rerun")
@@ -1053,17 +1119,35 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 // task's in-flight runs AND persists paused + paused_at, so the pause survives a restart
 // and the task timeout freezes while paused (see DB.SetPaused).
 func (s *Server) pauseTask(id string) {
+	lk := s.taskLock(id)
+	lk.Lock()
+	defer lk.Unlock()
 	s.engine.Pause(id)
 	if _, err := s.m.SetTaskPaused(id, true); err != nil {
 		log.Printf("[control] persist paused %s: %v", id, err)
 	}
 }
 
-// resumeTask un-pauses a non-terminal task. Order matters: persist the un-pause first
-// (which pushes deadline_at back by the paused duration), refresh the engine's cached
-// deadline, and only then lift the in-memory pause — otherwise the deadline coordinator
-// could wake on the stale deadline and settle the task the instant it resumes.
-func (s *Server) resumeTask(t *Task) {
+// resumeTask un-pauses a non-terminal task under the per-task lifecycle lock.
+func (s *Server) resumeTask(t *Task) bool {
+	lk := s.taskLock(t.ID)
+	lk.Lock()
+	defer lk.Unlock()
+	return s.resumeTaskLocked(t)
+}
+
+// resumeTaskLocked un-pauses a non-terminal task. Caller must hold s.taskLock(t.ID).
+// Order matters: reconcile the anti-pot sandbox BEFORE lifting pause (a paused edit
+// may have toggled antipot — fail the task rather than running an anti-pot task
+// unsealed on the host), then persist the un-pause (which pushes deadline_at back
+// by the paused duration), refresh the engine's cached deadline, and only then lift
+// the in-memory pause — otherwise the deadline coordinator could wake on the stale
+// deadline and settle the task the instant it resumes. Returns false if sandbox
+// setup failed and the task was marked failed.
+func (s *Server) resumeTaskLocked(t *Task) bool {
+	if !s.engine.syncSandbox(s.ctx, t) {
+		return false
+	}
 	dl, err := s.m.SetTaskPaused(t.ID, false)
 	if err != nil {
 		log.Printf("[control] persist resume %s: %v", t.ID, err)
@@ -1072,6 +1156,7 @@ func (s *Server) resumeTask(t *Task) {
 	}
 	s.engine.Run(s.ctx, t) // ensure loops are alive, then un-pause + nudge
 	s.engine.Resume(t)
+	return true
 }
 
 // getLLM returns the current LLM config (key never exposed).
@@ -1392,13 +1477,22 @@ func (s *Server) taskSandbox(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
+	antiPot := s.m.TaskAntiPot(t.ID)
+	// Read starting BEFORE active so the starting -> active handoff in ensureSandbox
+	// (sandboxes.Store before defer sandboxStarting.Delete) never exposes a false
+	// (starting=false, active=false) window.
+	starting := s.engine.SandboxStarting(t.ID)
 	container, image, targets, sealed, started, active := s.engine.SandboxStatus(t.ID)
+	if active {
+		starting = false
+	}
 	// 反pot MCP 执行位置:anti-pot 任务 → MCP 入隔离容器(connectMCPForAgent,镜像有公开默认值)。
 	mcpImg := mcpImage(s.m.pg)
-	mcpContained := t.AntiPot && mcpImg != ""
+	mcpContained := antiPot && mcpImg != ""
 	writeJSON(w, 200, SandboxStatusDTO{
-		AntiPot:      t.AntiPot,
+		AntiPot:      antiPot,
 		Active:       active,
+		Starting:     starting,
 		Sealed:       sealed,
 		Image:        image,
 		Container:    container,

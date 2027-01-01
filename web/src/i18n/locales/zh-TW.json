@@ -1658,7 +1658,9 @@
     "unnamed": "未命名任務",
     "taskCol": "任務",
     "antipotLabel": "蜜罐對抗",
-    "antipotHint": "工具命令在一次性隔離容器中執行,出口僅放行授權目標,並自動識別蜜罐/反制誘餌交人工確認。目標可能有對抗性(蜜罐、佈設反制)時啟用。需本機安裝 Docker。"
+    "antipotHint": "工具命令在一次性隔離容器中執行,出口僅放行授權目標,並自動識別蜜罐/反制誘餌交人工確認。目標可能有對抗性(蜜罐、佈設反制)時啟用。需本機安裝 Docker。",
+    "antipotRunningHint": "任務執行中無法切換蜜罐對抗模式，請先暫停任務後再修改（恢復後生效）。",
+    "sandboxFailedToast": "隔離沙箱啟動失敗，任務已標記為失敗，請檢視工作階段日誌"
   },
   "findings": {
     "stat": {
@@ -2002,7 +2004,11 @@
     "hostDetail": "常規模式",
     "badgeHint": "蜜罐對抗:工具命令在隔離容器執行、出口鎖死到授權目標",
     "mcpContained": "MCP 工具 · 隔離容器執行",
-    "mcpHost": "MCP 工具 · 本機執行"
+    "mcpHost": "MCP 工具 · 本機執行",
+    "unsealedTitle": "隔離容器未就緒",
+    "unsealedDetail": "任務正在執行但目前未偵測到活躍隔離容器，請暫停並重新恢復任務以重建隔離沙箱",
+    "startingTitle": "隔離沙箱啟動中",
+    "startingDetail": "正在拉取映像並初始化一次性隔離容器，完成後自動開始執行"
   },
   "potAlerts": {
     "readonlyTitle": "已識別 {{n}} 處蜜罐/反制誘餌",

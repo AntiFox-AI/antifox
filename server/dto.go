@@ -55,6 +55,7 @@ type TaskDTO struct {
 type SandboxStatusDTO struct {
 	AntiPot     bool   `json:"antipot"`      // task runs in anti-pot mode
 	Active      bool   `json:"active"`       // a sandbox container is currently up
+	Starting    bool   `json:"starting"`     // a sandbox container is currently pulling/starting
 	Sealed      bool   `json:"sealed"`       // L3 egress firewall active
 	Image       string `json:"image"`        // sandbox image
 	Container   string `json:"container"`    // sandbox container name

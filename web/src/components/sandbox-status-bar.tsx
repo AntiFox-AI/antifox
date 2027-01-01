@@ -2,30 +2,50 @@
 
 import * as React from "react";
 import { useTranslation } from "react-i18next";
-import { LockIcon, ServerIcon } from "lucide-react";
+import { Loader2Icon, LockIcon, ServerIcon, ShieldAlertIcon } from "lucide-react";
 
 import { api } from "@/lib/api";
-import type { SandboxStatus } from "@/lib/types";
+import type { SandboxStatus, TaskStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 // SandboxStatusBar makes "where is this task's worker executing" explicit — a
 // reassurance the frontend otherwise hides. For an anti-pot task it shows the live
 // disposable-sandbox status (image, egress lockdown, container, uptime); for a normal
 // task it shows that commands run directly on the host. Polls for a live uptime.
-export function SandboxStatusBar({ taskId, className }: { readonly taskId: string; readonly className?: string }) {
+export function SandboxStatusBar({
+  taskId,
+  taskStatus,
+  className,
+}: {
+  readonly taskId: string;
+  readonly taskStatus?: TaskStatus;
+  readonly className?: string;
+}) {
   const { t } = useTranslation();
   const [st, setSt] = React.useState<SandboxStatus | null>(null);
+  // Track which taskStatus the latest fetched sandbox snapshot corresponds to, so
+  // transitioning paused -> running refreshes /sandbox immediately without flashing
+  // an unsealed warning against the stale paused snapshot.
+  const [syncedStatus, setSyncedStatus] = React.useState<TaskStatus | undefined>(undefined);
 
   React.useEffect(() => {
     let alive = true;
-    const load = () => api.sandboxStatus(taskId).then((s) => alive && setSt(s)).catch(() => {});
+    const load = () =>
+      api
+        .sandboxStatus(taskId)
+        .then((s) => {
+          if (!alive) return;
+          setSt(s);
+          setSyncedStatus(taskStatus);
+        })
+        .catch(() => {});
     load();
     const id = setInterval(load, 5000);
     return () => {
       alive = false;
       clearInterval(id);
     };
-  }, [taskId]);
+  }, [taskId, taskStatus]);
 
   if (!st) return null;
 
@@ -42,10 +62,48 @@ export function SandboxStatusBar({ taskId, className }: { readonly taskId: strin
     );
   }
 
-  // Anti-pot. A live container → emerald "sealed" state (egress + uptime). Otherwise a
-  // calm, neutral bar that states 蜜罐对抗 is enabled and what it enforces at runtime —
-  // correct whether the task is pending, between runs, or finished (never a false "启动中").
+  // Anti-pot.
+  // 1) Live container → emerald "sealed" state (egress + uptime).
+  // 2) Container currently pulling/starting → calm blue/neutral "starting" indicator
+  //    (never conflate a normal cold start / image pull with an unsealed failure).
+  // 3) Task actively running with active=false and starting=false (after syncing the
+  //    latest status) → explicit amber warning so legacy/abnormal bare-host runs are surfaced.
+  // 4) Non-running (created/paused/terminal) → calm neutral bar stating what
+  //    Honeypot Countermeasures enforces at runtime.
   const live = st.active;
+  if (!live && st.starting) {
+    return (
+      <div
+        className={cn(
+          "flex items-start gap-2 rounded-md border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-700 dark:text-sky-300",
+          className,
+        )}
+      >
+        <Loader2Icon className="mt-0.5 size-4 shrink-0 animate-spin" />
+        <div className="min-w-0 space-y-0.5">
+          <div className="font-medium">{t("sandbox.startingTitle")}</div>
+          <div className="opacity-90">{t("sandbox.startingDetail")}</div>
+        </div>
+      </div>
+    );
+  }
+  const unsealedRunning = !live && !st.starting && taskStatus === "running" && syncedStatus === taskStatus;
+  if (unsealedRunning) {
+    return (
+      <div
+        className={cn(
+          "flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300",
+          className,
+        )}
+      >
+        <ShieldAlertIcon className="mt-0.5 size-4 shrink-0" />
+        <div className="min-w-0 space-y-0.5">
+          <div className="font-medium">{t("sandbox.unsealedTitle")}</div>
+          <div className="opacity-90">{t("sandbox.unsealedDetail")}</div>
+        </div>
+      </div>
+    );
+  }
   return (
     <div
       className={cn(

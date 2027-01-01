@@ -362,15 +362,7 @@ func (s *Server) toolSearchWorkerTraces() actool.CoreTool {
 
 // deriveTaskStatus mirrors listTasks' status derivation for the list_tasks tool.
 func (s *Server) deriveTaskStatus(t *Task) string {
-	switch {
-	case isTerminalStatus(t.Status):
-		return t.Status
-	case t.Paused || s.engine.IsPaused(t.ID):
-		return "paused"
-	case s.engine.Ready() && s.engine.Started(t.ID):
-		return "running"
-	}
-	return "created"
+	return s.taskStatus(t)
 }
 
 // orchestrationToolSeeds seeds the cross-task tools into the tools table so they

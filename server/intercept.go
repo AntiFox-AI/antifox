@@ -33,8 +33,8 @@ func (s *Server) chatGuard() *guard.Guard {
 // 审批卡 lands in the task transcript, and is cancelled if the task stops).
 func (s *Server) approvePotDecision(ctx context.Context, taskID int64, input json.RawMessage) bool {
 	id := strconv.FormatInt(taskID, 10)
-	t, ok := s.m.Task(id)
-	if !ok || !t.AntiPot || s.m.interceptor == nil {
+	_, ok := s.m.Task(id)
+	if !ok || !s.m.TaskAntiPot(id) || s.m.interceptor == nil {
 		return true
 	}
 	// Atomically claim the single per-task approval slot: only the first concurrent pot

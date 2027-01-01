@@ -94,11 +94,21 @@ interface Props {
   // showGoalHint surfaces the "changing the goal steers subsequent planning" note
   // (edit flows only — pointless on create).
   showGoalHint?: boolean;
+  // antipotDisabled locks the Honeypot Countermeasures switch while a task is
+  // actively running so the UI cannot advertise isolation without an active sandbox.
+  antipotDisabled?: boolean;
 }
 
 // TaskFormFields renders the shared task field set (name/description/goal/LLM/timeout)
 // used by the create-task and edit-task dialogs.
-export function TaskFormFields({ values, onChange, profiles, idPrefix = "task", showGoalHint }: Props) {
+export function TaskFormFields({
+  values,
+  onChange,
+  profiles,
+  idPrefix = "task",
+  showGoalHint,
+  antipotDisabled,
+}: Props) {
   const { t } = useTranslation();
   return (
     <div className="grid gap-4 py-2 sm:grid-cols-2">
@@ -190,10 +200,14 @@ export function TaskFormFields({ values, onChange, profiles, idPrefix = "task", 
           <Switch
             id={`${idPrefix}-antipot`}
             checked={values.antipot}
+            disabled={antipotDisabled}
             onCheckedChange={(c) => onChange({ antipot: c })}
           />
         </div>
         <p className="text-muted-foreground text-xs">{t("tasks.antipotHint")}</p>
+        {antipotDisabled && (
+          <p className="text-amber-600 dark:text-amber-400 text-xs">{t("tasks.antipotRunningHint")}</p>
+        )}
       </div>
     </div>
   );

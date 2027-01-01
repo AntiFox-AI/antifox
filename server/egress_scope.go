@@ -64,6 +64,14 @@ func (m *Manager) egressScopeCheck(host, port string) (allowed, enforce bool) {
 	return false, true
 }
 
+// invalidateEgressCache forces the next egressScopeCheck to rebuild the scope set
+// immediately (used after editing a task's antipot flag or target description/goal).
+func (m *Manager) invalidateEgressCache() {
+	m.egressMu.Lock()
+	m.egressExpires = time.Time{}
+	m.egressMu.Unlock()
+}
+
 // egressState returns the cached union of running tasks' authorized hosts, the set of
 // host-gateway ports anti-pot tasks authorize (loopback targets), and the id of a running
 // anti-pot task ("" when none), refreshing at most once per egressScopeTTL so the proxy hot
@@ -110,10 +118,12 @@ func (m *Manager) egressState() (map[string]struct{}, map[string]struct{}, strin
 		for _, h := range r.hosts {
 			set[antipotHost(h, r.anti)] = struct{}{}
 		}
-		if hosts, err := m.assets.HostsForTask(r.id); err == nil {
-			for _, h := range hosts {
-				if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
-					set[antipotHost(h, r.anti)] = struct{}{}
+		if m.assets != nil {
+			if hosts, err := m.assets.HostsForTask(r.id); err == nil {
+				for _, h := range hosts {
+					if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+						set[antipotHost(h, r.anti)] = struct{}{}
+					}
 				}
 			}
 		}
@@ -241,6 +251,9 @@ func hostInSet(host string, set map[string]struct{}) bool {
 
 // egressEnforceOn reports whether anti-pot egress enforcement is on (default on).
 func (m *Manager) egressEnforceOn() bool {
+	if m.pg == nil {
+		return true
+	}
 	v, ok, _ := m.pg.GetSetting(settingAntiPotEgressEnforce)
 	if !ok {
 		return true
