@@ -990,6 +990,55 @@ func (t *ToolSet) getWorkerOutput() actool.CoreTool {
 			if id <= 0 {
 				return actool.Errorf("intent_id 必填"), nil
 			}
+			if t.ts == nil {
+				return actool.Errorf("ExplorationStore 未初始化"), nil
+			}
+			// 若该意图当前在探索图中处于 running/open（如重启或恢复后已被重新领取/排队），
+			// 不得返回重启前残留的历史中断 kind='result'，否则 planner 会误判活 worker 已终止。
+			if node, nerr := t.ts.GetNode(id); nerr == nil && node != nil && node.Kind == "intent" {
+				switch node.State {
+				case "running":
+					acts, _, _ := t.ts.ActivityList(&id, 0, 1000)
+					lastResultIdx := -1
+					for i := range acts {
+						if acts[i].Kind == "result" {
+							lastResultIdx = i
+						}
+					}
+					var latestText *db.Activity
+					for i := lastResultIdx + 1; i < len(acts); i++ {
+						if acts[i].Kind == "text" {
+							latestText = &acts[i]
+						}
+					}
+					msg := "（该意图当前仍在运行中，尚未产生本轮最终结论；请勿根据历史中断记录误判其已结束。如需查看当前步骤请调用 get_worker_trace。）"
+					workerName := node.Owner
+					if latestText != nil {
+						if d, _ := t.ts.ActivityDetail(latestText.ID); d != "" {
+							msg = d
+						} else if latestText.Summary != "" {
+							msg = latestText.Summary
+						}
+						if latestText.Worker != "" {
+							workerName = latestText.Worker
+						}
+					}
+					return jsonResult(map[string]any{
+						"intent_id": id, "worker_name": workerName,
+						"state": "running", "running": true,
+						"final_text": harness.Sanitize(controlSecret, msg),
+						"summary":    harness.Sanitize(controlSecret, firstLine(msg, 200)),
+						"is_error":   false, "terminated": false,
+					})
+				case "open":
+					return jsonResult(map[string]any{
+						"intent_id": id, "state": "open", "running": false,
+						"final_text": "（该意图当前处于待领取排队状态 open，尚未执行完成）",
+						"summary":    "（该意图当前处于待领取排队状态 open，尚未执行完成）",
+						"is_error":   false, "terminated": false,
+					})
+				}
+			}
 			acts, _, err := t.ts.ActivityList(&id, 0, 1000)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -1211,8 +1260,8 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.addFinding(),
 		// 反pot 认知层：规划者综合研判时识破蜜罐/诱饵，记为情报（fact，非漏洞）。
 		t.reportSuspectedPot(),
-		// list_companies：查看企业列表 + scope + 资产数（拿 company_id / 理解归属范围）。
-		t.listCompanies(),
+		// list_assets / list_companies：查看全局资产库与企业 scope（planner 提示词引导按需查询并回填 asset_ids）。
+		t.listAssets(), t.listCompanies(),
 		// 知识库：规划时检索评分规则/目标/通用方法论以校准探索意图。
 		t.searchKnowledge(), t.listKnowledgeCategories(),
 	}

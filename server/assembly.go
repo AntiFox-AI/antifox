@@ -222,6 +222,16 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 			log.Printf("[tools] seed %s 失败: %v", s.Key, err)
 		}
 	}
+	// 老库迁移：早期 PlannerTools 遗漏了 list_assets，导致已初始化的 tools 表缺少
+	// "planner" 绑定；这里按 settings 标记幂等补绑一次（不覆盖用户后续手动解绑）。
+	const plannerListAssetsFlag = "planner_list_assets_binding_v1"
+	if v, _, _ := pg.GetSetting(plannerListAssetsFlag); v != "true" {
+		if err := pg.AddAgentToToolBinding("planner", []string{"list_assets"}); err != nil {
+			log.Printf("[tools] 补绑 planner->list_assets 失败: %v", err)
+		} else {
+			_ = pg.SetSetting(plannerListAssetsFlag, "true")
+		}
+	}
 	// Seed the traffic host tools so they're bindable per-agent like built-ins.
 	// Default binding = worker (preserves prior behavior). Their runtime availability
 	// is still gated by the global capture switch (hostTools() returns them only when
