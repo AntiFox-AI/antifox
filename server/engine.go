@@ -517,6 +517,17 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			e.incInflight(t.ID)
 			taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
 			met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, doneIntents, emit)
+			// 规划器瞬时错误重试（对齐 workerLoop）：防单次 unexpected EOF / 上游抖动导致
+			// 最后一个 worker 结束后的规划轮直接静默停摆、永无后续唤醒。
+			for attempt := 1; attempt <= modelErrorRetries &&
+				err != nil && ectx.Err() == nil && !e.IsPaused(t.ID) && !e.isSettling(t.ID) && !isTerminalStatus(t.Status); attempt++ {
+				log.Printf("[planner] task %s 规划出错(%v)，%v 后重试 (%d/%d)",
+					t.ID, err, modelErrorRetryBackoff, attempt, modelErrorRetries)
+				if sleepCtx(ectx, modelErrorRetryBackoff) {
+					break
+				}
+				met, reason, err = planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, doneIntents, emit)
+			}
 			e.decInflight(t.ID)
 			switch {
 			case err != nil && ectx.Err() == nil:
