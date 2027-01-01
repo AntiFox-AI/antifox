@@ -240,7 +240,11 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 				if data == "[DONE]" {
 					break
 				}
-				evs, sr, u, ok := parseOpenAIFrame(data, started)
+				evs, sr, u, ok, ferr := parseOpenAIFrame(data, started)
+				if ferr != nil {
+					streamErr = ferr
+					break
+				}
 				if sr != "" {
 					stopReason = sr
 				}
@@ -419,7 +423,7 @@ func pickReasoning(fields ...string) string {
 	return ""
 }
 
-func parseOpenAIFrame(data string, started map[int]bool) (evs []StreamEvent, stopReason string, usage Usage, hasUsage bool) {
+func parseOpenAIFrame(data string, started map[int]bool) (evs []StreamEvent, stopReason string, usage Usage, hasUsage bool, frameErr error) {
 	var f struct {
 		Choices []struct {
 			Delta struct {
@@ -439,16 +443,27 @@ func parseOpenAIFrame(data string, started map[int]bool) (evs []StreamEvent, sto
 				CachedTokens int `json:"cached_tokens"`
 			} `json:"prompt_tokens_details"`
 		} `json:"usage"`
+		Error *struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+			Code    any    `json:"code"`
+		} `json:"error"`
 	}
 	if err := json.Unmarshal([]byte(data), &f); err != nil {
-		return nil, "", Usage{}, false
+		return nil, "", Usage{}, false, nil
+	}
+	if f.Error != nil && (f.Error.Message != "" || f.Error.Code != nil) {
+		if f.Error.Code != nil && fmt.Sprint(f.Error.Code) != "" {
+			return nil, "", Usage{}, false, fmt.Errorf("openai: stream error (%v): %s", f.Error.Code, f.Error.Message)
+		}
+		return nil, "", Usage{}, false, fmt.Errorf("openai: stream error: %s", f.Error.Message)
 	}
 	if f.Usage != nil {
 		usage = Usage{InputTokens: f.Usage.PromptTokens, OutputTokens: f.Usage.CompletionTokens, CacheReadTokens: f.Usage.PromptTokensDetails.CachedTokens}
 		hasUsage = true
 	}
 	if len(f.Choices) == 0 {
-		return nil, "", usage, hasUsage
+		return nil, "", usage, hasUsage, nil
 	}
 	ch := f.Choices[0]
 	if think := pickReasoning(ch.Delta.ReasoningContent, ch.Delta.Reasoning, ch.Delta.ReasoningText); think != "" {
@@ -473,7 +488,7 @@ func parseOpenAIFrame(data string, started map[int]bool) (evs []StreamEvent, sto
 	if ch.FinishReason != "" {
 		stopReason = mapOpenAIFinish(ch.FinishReason)
 	}
-	return evs, stopReason, usage, hasUsage
+	return evs, stopReason, usage, hasUsage, nil
 }
 
 func mapOpenAIFinish(r string) string {

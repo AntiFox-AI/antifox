@@ -248,11 +248,16 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string) *Serv
 		// loop——非活跃任务重启后也能在到点后被收尾(deadline 已过则立即走收尾时序)。
 		if !isTerminalStatus(t.Status) {
 			s.engine.startDeadlineCoordinator(ctx, t)
+			// 多任务重启自愈:为所有非终态且未暂停的任务拉起 engine 循环，避免仅 ActiveTask
+			// 启动而其他任务卡在「已创建(created)」且 open 意图无人领取。
+			if !t.Paused {
+				s.engine.Run(ctx, t)
+			}
 		}
 	}
-	// resume the active task's engine; other tasks resume when opened (setActive).
-	// (a restored-paused task's loops still start but idle until resumed.)
-	if t := m.ActiveTask(); t != nil {
+	// resume the active task's engine if not already started above
+	// (a restored-paused active task's loops still start but idle until resumed).
+	if t := m.ActiveTask(); t != nil && !s.engine.Started(t.ID) {
 		s.engine.Run(ctx, t)
 	}
 	return s
@@ -2285,6 +2290,11 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	// reloads and updates live: the conversation lives in the activity stream as
 	// worker="mainagent" (the per-task activity table, replayed via SSE).
 	s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "user", Summary: req.Message})
+	// 兜底拉起引擎:若该任务非终态、未暂停但尚未启动 engine 循环(如重启后未点过 setActive),
+	// 在主 Agent 对话开始前拉起 planner/worker 循环,防止主 Agent 写入的 open 意图无人领取。
+	if !isTerminalStatus(t.Status) && !t.Paused && !s.engine.IsPaused(t.ID) && !s.engine.Started(t.ID) {
+		s.engine.Run(s.ctx, t)
+	}
 	if ma := s.mainAgentRef(); ma != nil {
 		// 人工操舵优先：若有正在跑的一轮，先取消它（抢占），新消息接管——绝不因"忙"而拒收。
 		// 旧行为在忙时返回 409，导致坏网络下卡住的一轮把用户的"暂停/梳理"指令挡在门外。

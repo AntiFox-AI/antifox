@@ -58,10 +58,16 @@ func (c *Config) defaults() {
 
 // compactableTools — tools whose results MicroCompact may clear. Mirrors
 // claude-code COMPACTABLE_TOOLS (file read, shell, grep/glob, web, edit/write);
-// deliberately excludes LS/MultiEdit/NotebookEdit.
+// plus AntiFox's bulky read-only graph/trace/knowledge/traffic queries so
+// mainagent/planner transcripts don't balloon past the 5-minute chatTurnTimeout.
 var compactableTools = map[string]bool{
 	"Read": true, "Bash": true, "Grep": true, "Glob": true,
 	"WebFetch": true, "WebSearch": true, "Edit": true, "Write": true,
+	"graph_overview": true, "get_worker_output": true,
+	"get_worker_trace": true, "search_all_worker_traces": true, "list_worker_traces": true,
+	"list_facts": true, "list_assets": true, "list_findings": true,
+	"node_detail": true, "search_knowledge": true,
+	"traffic_search": true, "traffic_get": true,
 }
 
 const (
