@@ -36,6 +36,9 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
+import { agentDisplayName } from "@/lib/agent-display";
+import { ContentModeSwitcher, type ContentMode } from "@/components/content-mode-switcher";
+import { systemToolDisplayDescription, systemToolDisplayGuide } from "@/lib/system-tool-display";
 import type { Agent, Tool } from "@/lib/types";
 
 // Traffic tools are host tools gated by the global 流量捕获 switch: bindable, but
@@ -159,6 +162,8 @@ function ToolEditor({
   // traffic tools can't be bound/enabled until the global 流量捕获 switch is on.
   const trafficGated = TRAFFIC_TOOL_KEYS.has(tool.key) && !captureOn;
   const [description, setDescription] = React.useState(tool.description);
+  const [contentMode, setContentMode] = React.useState<ContentMode>("guide");
+  const displayGuide = systemToolDisplayGuide({ ...tool, description }, t);
   const [bound, setBound] = React.useState<string[]>(tool.agents);
   const [enabled, setEnabled] = React.useState(tool.enabled);
   const [rows, setRows] = React.useState<ParamRow[]>(() => toRows(tool.schema));
@@ -200,7 +205,28 @@ function ToolEditor({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4">
+      {displayGuide && <div className="px-4 pt-2"><ContentModeSwitcher mode={contentMode} onChange={setContentMode} /></div>}
+      {displayGuide && contentMode === "guide" && (
+        <div className="m-4 space-y-3 rounded-md border bg-muted/30 p-4 text-sm">
+          <p>{displayGuide}</p>
+          {rows.length > 0 && (
+            <div className="space-y-2">
+              <p className="font-medium">{t("contentGuide.parameterHeading")}</p>
+              <ul className="space-y-1">
+                {rows.map((row) => (
+                  <li key={(row.parentKey ?? "") + "." + row.name} className="font-mono text-xs">
+                    {row.parentKey ? `${row.parentKey}.` : ""}{row.name} ({row.type || "?"}{row.required ? `, ${t("tools.editor.required")}` : ""})
+                  </li>
+                ))}
+              </ul>
+              <p className="text-muted-foreground text-xs">{t("contentGuide.parameterNotice")}</p>
+            </div>
+          )}
+          <p>{t("contentGuide.toolConfig")}</p>
+          <p className="text-muted-foreground text-xs">{t("contentGuide.toolNotice")}</p>
+        </div>
+      )}
+      <div className={displayGuide && contentMode === "guide" ? "hidden" : "flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4"}>
         {trafficGated && (
           <div className="border-amber-500/40 bg-amber-500/10 text-muted-foreground rounded-md border px-3 py-2 text-xs">
             {t("tools.editor.trafficGatedPre")}
@@ -220,7 +246,7 @@ function ToolEditor({
                     disabled={trafficGated}
                     onCheckedChange={() => toggleAgent(ag.key)}
                   />
-                  {ag.name}
+                  {agentDisplayName(ag, t)}
                   <span className="text-muted-foreground font-mono text-xs">{ag.key}</span>
                 </label>
               ))}
@@ -300,8 +326,8 @@ function ToolEditor({
         </div>
       </div>
 
-      <Separator className="mt-4" />
-      <div className="flex flex-wrap gap-2 p-4">
+      <Separator className={displayGuide && contentMode === "guide" ? "hidden" : "mt-4"} />
+      <div className={displayGuide && contentMode === "guide" ? "hidden" : "flex flex-wrap gap-2 p-4"}>
         <Button size="sm" onClick={save} disabled={saving}>
           <SaveIcon /> {t("common.save")}
         </Button>
@@ -344,7 +370,7 @@ function ToolGridCard({ tool, onClick }: { tool: Tool; onClick: () => void }) {
         )}
       </div>
       <p className="text-muted-foreground line-clamp-1 h-4 text-xs">
-        {tool.description || t("tools.card.noDesc")}
+        {systemToolDisplayDescription(tool, t) || t("tools.card.noDesc")}
       </p>
       <div className="mt-auto flex flex-wrap gap-1 pt-1">
         {tool.agents.length === 0 && (
@@ -783,7 +809,7 @@ function CustomToolDialog({
               {agents.map((a) => (
                 <label key={a.key} className="flex items-center gap-2 text-sm">
                   <Checkbox checked={bound.includes(a.key)} onCheckedChange={() => toggleAgent(a.key)} />
-                  {a.name}<span className="text-muted-foreground font-mono text-xs">{a.key}</span>
+                  {agentDisplayName(a, tr)}<span className="text-muted-foreground font-mono text-xs">{a.key}</span>
                 </label>
               ))}
             </div>
